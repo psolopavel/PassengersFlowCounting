@@ -278,7 +278,9 @@ function continuedBlocks() {
 
 function visibleAutoSegs() {
     const cont = continuedBlocks();
-    return autoSegs.filter((s) => !(s.assumed_start && cont.has(s.block_uid)));
+    const hidden = new Set(blocks.filter((b) => b.dismissed).map((b) => b.uid));
+    return autoSegs.filter((s) => !hidden.has(s.block_uid)
+        && !(s.assumed_start && cont.has(s.block_uid)));
 }
 
 function sortTrips() {
@@ -652,12 +654,21 @@ function cloneData(value) {
     return JSON.parse(JSON.stringify(value));
 }
 
-/** Склеює вікна обабіч порожнього проїзду. true — розріз прибрано. */
-function collapseEmptyEnded(trip, block) {
-    const after = windowOf(trip);
-    if (!after || !block) return false;
-    const before = windows.find((w) => w !== after && w.right && w.right.block_uid === block.uid);
-    if (!before) return false;
+/** Порожній проїзд між двома ручними ділянками: трек є, відрізків для підрахунку немає. */
+function bridgeBefore(w) {
+    const uid = w.left && w.left.block_uid;
+    const block = uid && blocks.find((b) => b.uid === uid);
+    if (!block || block.dismissed) return null;
+    if (autoSegs.some((s) => s.block_uid === block.uid && !s.assumed_start)) return null;
+    const before = windows.find((prev) => prev !== w && prev.right && prev.right.block_uid === block.uid);
+    if (!before) return null;
+    return { block, before };
+}
+
+/** Склеює дві ручні ділянки, прибираючи порожній проїзд між ними. */
+function joinAcross(before, after, block, dropTrip) {
+    if (!before || !after || !block || block.dismissed) return false;
+    if (autoSegs.some((s) => s.block_uid === block.uid && !s.assumed_start)) return false;
     dismissals.push({
         block_uid: block.uid,
         before_uid: before.uid,
@@ -669,15 +680,47 @@ function collapseEmptyEnded(trip, block) {
     });
     before.right = after.right;
     before.end_utc = after.end_utc;
-    for (const t of trips) {
-        if (t !== trip && t.window_uid === after.uid) t.window_uid = before.uid;
-    }
-    trips = trips.filter((t) => t !== trip);
+    trips = trips.filter((t) => {
+        if (t === dropTrip) return false;
+        if (t.window_uid !== after.uid) return true;
+        if (t.from_left && (t.ended_on_track || !operatorMarks(t).length)) return false;
+        if (t.from_left) {
+            t.from_left = false;
+            t.ended_on_track = false;
+            for (const mark of t.marks) delete mark.anchor;
+        }
+        t.window_uid = before.uid;
+        return true;
+    });
     const idx = windows.indexOf(after);
     if (idx >= 0) windows.splice(idx, 1);
     windowById.delete(after.uid);
     block.dismissed = true;
     return true;
+}
+
+function joinWindow(w) {
+    const bridge = bridgeBefore(w);
+    if (!bridge) return;
+    const mins = Math.round((w.start_utc - bridge.before.end_utc) / 60);
+    const span = mins >= 1 ? `Між ними близько ${mins} хв треку без відрізків — ` : "";
+    const question = "Об'єднати з попередньою ділянкою? "
+        + span
+        + "цей час увійде в ручну розмітку. Скасувати можна кнопкою «Повернути».";
+    if (!window.confirm(question)) return;
+    if (!joinAcross(bridge.before, w, bridge.block, null)) return;
+    if (sel && sel.kind === "window" && sel.uid === w.uid) sel = null;
+    changed();
+    player.flushAutosave(false);
+}
+
+/** Склеює вікна обабіч порожнього проїзду. true — розріз прибрано. */
+function collapseEmptyEnded(trip, block) {
+    const after = windowOf(trip);
+    if (!after || !block) return false;
+    const before = windows.find((w) => w !== after && w.right && w.right.block_uid === block.uid);
+    if (!before) return false;
+    return joinAcross(before, after, block, trip);
 }
 
 function restoreDismissal(snap) {
@@ -1311,6 +1354,17 @@ function windowEl(w) {
     head.addEventListener("click", () => selectWindow(w.uid));
     el.appendChild(head);
 
+    if (!readOnly && bridgeBefore(w)) {
+        const joinBtn = document.createElement("button");
+        joinBtn.type = "button";
+        joinBtn.className = "cm-end-on-track";
+        joinBtn.textContent = "Об'єднати";
+        joinBtn.title = "Між цією ділянкою і попередньою є трек без відрізків. "
+            + "Приєднати цей час до ручної розмітки";
+        joinBtn.addEventListener("click", (e) => { e.stopPropagation(); joinWindow(w); });
+        el.appendChild(joinBtn);
+    }
+
     if (status.text) {
         const st = document.createElement("div");
         st.className = "ch-window-status";
@@ -1345,7 +1399,7 @@ function renderSidebar() {
     }
 
     const items = [
-        ...blocks.map((b) => ({ utc: b.start_utc, order: 1, el: () => blockEl(b, visible) })),
+        ...blocks.filter((b) => !b.dismissed).map((b) => ({ utc: b.start_utc, order: 1, el: () => blockEl(b, visible) })),
         ...windows.map((w) => ({ utc: w.start_utc, order: 0, el: () => windowEl(w) })),
     ].sort((a, b) => a.utc - b.utc || a.order - b.order);
     for (const item of items) {

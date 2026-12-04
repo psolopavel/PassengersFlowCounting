@@ -692,6 +692,26 @@ async def count_comment_update(
     return JSONResponse({"ok": True, "comment": comment})
 
 
+@router.post("/count/{car_id}/dismiss-warning")
+async def count_dismiss_warning(
+    car_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_panel_access),
+):
+    """Закриття системного повідомлення на сторінці підрахунку: {day, text, panelType?, counter_id?}."""
+    body = await request.json()
+    ref_day = _parse_day(body.get("day", "")) or _today_local()
+    target_id = _target_counter_id(user, body.get("counter_id"))
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    if session is None:
+        return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    css.dismiss_warning(db, session, str(body.get("text") or ""))
+    return JSONResponse({"ok": True})
+
+
 @router.post("/count/{car_id}/delete")
 def count_delete(
     car_id: int,

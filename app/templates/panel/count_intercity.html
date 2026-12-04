@@ -40,8 +40,13 @@
         </div>
 
         {% if warnings %}
-        <div class="cc-notice" role="note">
-            {% for w in warnings %}{{ w }}{% if not loop.last %}<br>{% endif %}{% endfor %}
+        <div class="cc-notice" id="ccNotices" role="note">
+            {% for w in warnings %}
+            <div class="cc-notice-item" data-warning="{{ w }}">
+                <span>{{ w }}</span>
+                <button type="button" class="cc-notice-close" aria-label="Закрити повідомлення">×</button>
+            </div>
+            {% endfor %}
         </div>
         {% endif %}
 
@@ -124,5 +129,6 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/js/count_notices.js"></script>
 <script type="module" src="/static/js/count_intercity.js"></script>
 {% endblock %}

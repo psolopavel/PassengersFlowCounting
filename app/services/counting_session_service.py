@@ -426,6 +426,19 @@ def save_hybrid(
     return save_progress(db, session, data=data, add_time_sec=add_time_sec)
 
 
+def dismiss_warning(db: Session, session: CountingSession, text: str) -> None:
+    """Прибирає закрите рахувальником системне повідомлення з data.warnings."""
+    raw = (text or "").strip()
+    if not raw:
+        return
+    data = load_data(session) or {}
+    warnings = [w for w in (data.get("warnings") or []) if str(w).strip() != raw]
+    if warnings == (data.get("warnings") or []):
+        return
+    data["warnings"] = warnings
+    save_progress(db, session, data=data)
+
+
 def sync_manual_routes(
     db: Session, routes_db: Session, session: CountingSession, car
 ) -> list[str]:

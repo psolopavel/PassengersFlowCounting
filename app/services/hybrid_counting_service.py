@@ -222,8 +222,16 @@ def _copy(value):
     return value
 
 
-def _block_has_segments(data: dict, block_uid: str) -> bool:
-    return any(s.get("block_uid") == block_uid for s in data.get("auto_segments") or [])
+def _block_has_operator_segments(data: dict, block_uid: str) -> bool:
+    """Відрізки, які рахувальник бачить у списку.
+
+    Ведучий assumed_start ховається, коли попередня ходка переходить у проїзд,
+    і сам по собі блок на екрані не з'являється.
+    """
+    return any(
+        s.get("block_uid") == block_uid and not s.get("assumed_start")
+        for s in data.get("auto_segments") or []
+    )
 
 
 def collapse_empty_block(data: dict, block_uid: str, chronology: list | None) -> bool:
@@ -236,7 +244,7 @@ def collapse_empty_block(data: dict, block_uid: str, chronology: list | None) ->
     blocks = {b["uid"]: b for b in data.get("auto_blocks") or []}
     block = blocks.get(uid)
     windows: list[dict] = data.get("windows") or []
-    if block is None or _block_has_segments(data, uid):
+    if block is None or _block_has_operator_segments(data, uid):
         return False
     if any(d.get("block_uid") == uid for d in data.get("block_dismissals") or []):
         return False
@@ -318,7 +326,7 @@ def carry_dismissals(old: dict, new: dict, chronology: list, time_tol: int) -> N
         for block in new.get("auto_blocks") or []:
             if block.get("route_id") != route_id or block.get("dismissed"):
                 continue
-            if _block_has_segments(new, block["uid"]):
+            if _block_has_operator_segments(new, block["uid"]):
                 continue
             if (abs(int(block.get("start_utc") or 0) - int(when)) <= time_tol
                     or abs(int(block.get("end_utc") or 0) - int(when)) <= time_tol):
@@ -781,6 +789,10 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
 
     for _start, _order, kind, item in items:
         if kind == "block":
+            if item.get("dismissed"):
+                if carry is not None and carry[1] == item["uid"]:
+                    carry = None
+                continue
             continued = carry is not None and carry[1] == item["uid"]
             tid = carry[0] if continued else new_trip(item["route_id"], item["route_name"])
             carry = None

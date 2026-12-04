@@ -986,19 +986,228 @@ def _overlap(a0: int, a1: int, b0: int, b1: int) -> int:
     return max(0, min(a1, b1) - max(a0, b0))
 
 
+_SYNC_EDGE_TOL = 300
+_SYNC_COVER = 0.7
+_SYNC_PIECE = 0.25
+
+
+def _seg_span(seg: dict) -> tuple[int, int]:
+    start = int(seg.get("period_start_utc") or 0)
+    end = int(seg.get("period_end_utc") or 0)
+    if end < start:
+        end = start
+    return start, end
+
+
+def _seg_cover(old: dict, new: dict) -> float:
+    """Доля старого інтервалу, яку накриває новий."""
+    start, end = _seg_span(old)
+    length = end - start
+    overlap = _overlap(start, end, *_seg_span(new))
+    if length <= 0:
+        return 1.0 if abs(start - _seg_span(new)[0]) <= _SYNC_EDGE_TOL else 0.0
+    return overlap / length
+
+
+def _seg_edges_close(old: dict, new: dict, tol: int) -> bool:
+    a0, a1 = _seg_span(old)
+    b0, b1 = _seg_span(new)
+    return abs(a0 - b0) <= tol and abs(a1 - b1) <= tol
+
+
+def _seg_identity(seg: dict) -> tuple:
+    if seg.get("zone_id") is not None and not seg.get("from_stop"):
+        return ("zone", seg.get("zone_id"))
+    from_stop = seg.get("from_stop") or {}
+    to_stop = seg.get("to_stop") or {}
+    if from_stop.get("id") is None and to_stop.get("id") is None:
+        return ("key", seg.get("seg_key"))
+    return ("stops", seg.get("route_id"), from_stop.get("id"), to_stop.get("id"))
+
+
+def _seg_label(seg: dict) -> str:
+    start, end = _seg_span(seg)
+    clock = f"{_hm(start)}–{_hm(end)}" if start else ""
+    from_name = (seg.get("from_stop") or {}).get("name")
+    to_name = (seg.get("to_stop") or {}).get("name")
+    if from_name or to_name:
+        return f"«{from_name or '—'} – {to_name or '—'}» {clock}".strip()
+    zone = seg.get("zone_name")
+    if zone:
+        return f"«{zone}» {clock}".strip()
+    return clock or str(seg.get("seg_key") or "відрізок")
+
+
+def _seg_values_text(seg: dict, fields: tuple[str, ...]) -> str:
+    labels = {"entered": "вхід", "exited": "вихід"}
+    parts = []
+    for field in fields:
+        if seg.get(field) is None:
+            continue
+        prefix = labels.get(field)
+        parts.append(str(seg[field]) if not prefix else f"{prefix} {seg[field]}")
+    return ", ".join(parts) or "—"
+
+
+def _union_cover(old: dict, segs: list[dict]) -> float:
+    start, end = _seg_span(old)
+    length = max(end - start, 1)
+    clips = []
+    for seg in segs:
+        lo = max(start, _seg_span(seg)[0])
+        hi = min(end, _seg_span(seg)[1])
+        if hi > lo:
+            clips.append((lo, hi))
+    clips.sort()
+    total = 0
+    cur_lo = cur_hi = None
+    for lo, hi in clips:
+        if cur_lo is None:
+            cur_lo, cur_hi = lo, hi
+        elif lo <= cur_hi:
+            cur_hi = max(cur_hi, hi)
+        else:
+            total += cur_hi - cur_lo
+            cur_lo, cur_hi = lo, hi
+    if cur_lo is not None:
+        total += cur_hi - cur_lo
+    return total / length
+
+
+def transfer_segment_values(
+    old_segs: list | None,
+    new_segs: list | None,
+    fields: tuple[str, ...],
+) -> dict:
+    """Переносить заповнені поля на нові відрізки.
+
+    Кожен старий і кожен новий відрізок використовується не більше одного разу.
+    Спочатку той самий seg_key і межі в межах хвилини, потім та сама пара
+    зупинок (або та сама зона) з сильним перетином часу, інакше єдиний відрізок
+    на тому самому часі, навіть якщо зупинки інші. Розпад одного відрізка на
+    кілька порівнянних частин число не ділить — його знімають.
+    """
+    old_segs = list(old_segs or [])
+    new_segs = list(new_segs or [])
+    filled = [
+        i for i, seg in enumerate(old_segs)
+        if any(seg.get(field) is not None for field in fields)
+    ]
+    plans: list[tuple] = []
+    refused: dict[int, str] = {}
+
+    def _split_warning(seg: dict) -> str:
+        return (
+            f"Відрізок {_seg_label(seg)} ({_seg_values_text(seg, fields)}) "
+            "розбився на кілька — число не перенесено, порахуйте частини заново."
+        )
+
+    def _drop_warning(seg: dict) -> str:
+        return (
+            f"Знято {_seg_values_text(seg, fields)} з відрізка {_seg_label(seg)}: "
+            "інтервал більше не збігається з треком."
+        )
+
+    for i in filled:
+        old = old_segs[i]
+        exact: list[tuple[float, int]] = []
+        strong: list[tuple[float, int]] = []
+        pieces: list[tuple[float, int]] = []
+        time_hits: list[tuple[float, int]] = []
+        for j, new in enumerate(new_segs):
+            cover = _seg_cover(old, new)
+            same = _seg_identity(old) == _seg_identity(new)
+            if (
+                old.get("seg_key")
+                and old.get("seg_key") == new.get("seg_key")
+                and _seg_edges_close(old, new, EDGE_TOL_SEC)
+            ):
+                exact.append((cover, j))
+            if same and (_seg_edges_close(old, new, _SYNC_EDGE_TOL) or cover >= _SYNC_COVER):
+                strong.append((cover, j))
+            elif cover >= _SYNC_PIECE:
+                pieces.append((cover, j))
+            if not same and cover >= _SYNC_COVER:
+                time_hits.append((cover, j))
+
+        if exact:
+            exact.sort(reverse=True)
+            plans.append((0, exact[0][0], i, exact[0][1], "exact"))
+            continue
+        if len(strong) == 1:
+            plans.append((1, strong[0][0], i, strong[0][1], "identity"))
+            continue
+        if len(strong) > 1:
+            strong.sort(reverse=True)
+            best, second = strong[0], strong[1]
+            if best[0] >= _SYNC_COVER and best[0] >= second[0] * 1.5:
+                plans.append((1, best[0], i, best[1], "split"))
+            else:
+                refused[i] = _split_warning(old)
+            continue
+        # Нова зупинка посередині дає інші пари, але разом вони накривають старий інтервал.
+        if (
+            len(pieces) >= 2
+            and max(cover for cover, _j in pieces) < _SYNC_COVER
+            and _union_cover(old, [new_segs[j] for _cover, j in pieces]) >= _SYNC_COVER
+        ):
+            refused[i] = _split_warning(old)
+            continue
+        if len(time_hits) == 1:
+            plans.append((2, time_hits[0][0], i, time_hits[0][1], "time"))
+            continue
+        if len(time_hits) > 1:
+            time_hits.sort(reverse=True)
+            if time_hits[0][0] >= time_hits[1][0] + 0.2:
+                plans.append((2, time_hits[0][0], i, time_hits[0][1], "time"))
+                continue
+        refused[i] = _drop_warning(old)
+
+    plans.sort(key=lambda item: (item[0], -item[1]))
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+    warnings = list(refused.values())
+    for _priority, _cover, i, j, reason in plans:
+        if i in used_old or i in refused or j in used_new:
+            continue
+        used_old.add(i)
+        used_new.add(j)
+        for field in fields:
+            if old_segs[i].get(field) is not None:
+                new_segs[j][field] = old_segs[i][field]
+        if reason == "split":
+            warnings.append(
+                f"Відрізок {_seg_label(old_segs[i])} змінився — "
+                f"{_seg_values_text(old_segs[i], fields)} залишено на "
+                f"{_seg_label(new_segs[j])}, перевірте."
+            )
+        elif reason == "time":
+            warnings.append(
+                f"Відрізок {_seg_label(old_segs[i])}: зупинки змінилися, "
+                f"{_seg_values_text(old_segs[i], fields)} залишено на той самий час "
+                f"({_seg_label(new_segs[j])}) — перевірте."
+            )
+
+    for i in filled:
+        if i not in used_old and i not in refused:
+            warnings.append(_drop_warning(old_segs[i]))
+
+    return {
+        "kept": len(used_old),
+        "dropped": len(filled) - len(used_old),
+        "warnings": warnings,
+    }
+
+
 def merge_rebuild(old: dict | None, new: dict, time_tol: int) -> dict:
-    """Переносить введене зі старої data в нову; ручні відмітки, на місце яких
-    прийшов трек, видаляються (перелік — у warnings)."""
+    """Переносить хронологію зі старої data в нову; ручні відмітки, на місце яких
+    прийшов трек, видаляються (перелік — у warnings).
+
+    Числа авто-відрізків сюди не копіюються: їх переносить transfer_segment_values
+    до виклику. Ключ авто-відрізка містить час старту і при зсуві більше не збігається.
+    """
     if not is_hybrid(old):
         return apply_chronology(new, sanitize_chronology([], new["windows"], new["routes_catalog"]))
-
-    old_auto = {s["seg_key"]: s for s in old.get("auto_segments") or []}
-    for seg in new["auto_segments"]:
-        prev = old_auto.get(seg["seg_key"])
-        if (prev and prev.get("count") is not None
-                and abs(int(prev["period_start_utc"]) - seg["period_start_utc"]) <= time_tol
-                and abs(int(prev["period_end_utc"]) - seg["period_end_utc"]) <= time_tol):
-            seg["count"] = prev["count"]
 
     old_windows = {w["uid"]: w for w in old.get("windows") or []}
     new_windows = {w["uid"]: w for w in new["windows"]}

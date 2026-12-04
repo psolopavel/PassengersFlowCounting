@@ -166,6 +166,7 @@ def count_view(
     counter_id: int | None = None,
     mode: str = "",
     db: Session = Depends(get_db),
+    gps_db: Session = Depends(get_gps_db),
     routes_db: Session = Depends(get_routes_db),
     user: User = Depends(require_panel_access),
 ):
@@ -173,6 +174,10 @@ def count_view(
 
     mode=view — лише перегляд: поля вимкнені, без збереження й автосейву
     (не змінює ні чисел, ні статусу, ні time_spent_sec).
+
+    Незавершена сесія (in_progress) при відкритті звіряє GPS за день. Якщо трек
+    змінився, відрізки пересобираются, уже введені числа лишаються на тих самих
+    часових інтервалах.
     """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
@@ -186,6 +191,19 @@ def count_view(
     if car is not None:
         session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
         data = css.load_data(session) if session else None
+
+    if (
+        car is not None
+        and session is not None
+        and data is not None
+        and not read_only
+        and session.status == "in_progress"
+        and data.get("kind") != "city"
+    ):
+        css.refresh_session_if_track_changed(
+            db, gps_db, routes_db, session, car,
+        )
+        data = css.load_data(session)
 
     if car is not None and data is not None and data.get("kind") in (
         "city", "intercity", "final_stop"
@@ -297,6 +315,7 @@ def count_view(
             panel_mode_label=panel_mode_label,
             read_only=read_only,
             routes_viewer_href=routes_viewer_href,
+            warnings=data.get("warnings") or [],
             config_json=json.dumps(config, ensure_ascii=False),
             active_page="count",
         )

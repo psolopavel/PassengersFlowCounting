@@ -137,6 +137,7 @@ def _build_city(car, day: date, gps_db: Session) -> dict:
         gps_db, car.imei, start_unix, end_unix
     )
     distance_km = track_service.track_distance_km(track)
+    track_fp = track_service.track_fingerprint(track)
     return {
         "kind": "city",
         "source_used": car.count_source,
@@ -148,7 +149,7 @@ def _build_city(car, day: date, gps_db: Session) -> dict:
             "source": f"gps.{source_table}" if source_table else None,
         },
         "result": {"in_salon_total": None},
-        "meta": {"rebuild_count": 0},
+        "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": [],
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
     }
@@ -196,6 +197,8 @@ def _build_intercity(
     track, source_table = track_service.get_day_track(
         gps_db, car.imei, start_unix, end_unix
     )
+    # До дорисовки: отпечаток должен совпадать с сырым GPS при следующем открытии.
+    track_fp = track_service.track_fingerprint(track)
     if source_table is None:
         warnings.append(f"IMEI {car.imei} не знайдено в gps.trackers")
 
@@ -291,7 +294,7 @@ def _build_intercity(
         },
         "route_periods": route_periods,
         "segments": segments,
-        "meta": {"rebuild_count": 0},
+        "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": warnings,
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
     }
@@ -308,6 +311,7 @@ def _build_intercity_manual(
     track, source_table = track_service.get_day_track(
         gps_db, car.imei, start_unix, end_unix
     )
+    track_fp = track_service.track_fingerprint(track)
     if source_table is None:
         warnings.append(f"IMEI {car.imei} не знайдено в gps.trackers")
 
@@ -327,7 +331,7 @@ def _build_intercity_manual(
             "source": f"gps.{source_table}" if source_table else None,
         },
         "routes_catalog": catalog,
-        "meta": {"rebuild_count": 0},
+        "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": warnings,
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
     }
@@ -346,6 +350,7 @@ def _build_intercity_hybrid(
     track, source_table = track_service.get_day_track(
         gps_db, car.imei, start_unix, end_unix
     )
+    track_fp = track_service.track_fingerprint(track)
     if source_table is None:
         warnings.append(f"IMEI {car.imei} не знайдено в gps.trackers")
 
@@ -372,7 +377,7 @@ def _build_intercity_hybrid(
         },
         "routes_catalog": catalog,
         **parts,
-        "meta": {"rebuild_count": 0},
+        "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": warnings,
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
     }
@@ -404,6 +409,7 @@ def _build_final_stop(
     track, source_table = track_service.get_day_track(
         gps_db, car.imei, start_unix, end_unix
     )
+    track_fp = track_service.track_fingerprint(track)
     if source_table is None:
         warnings.append(f"IMEI {car.imei} не знайдено в gps.trackers")
 
@@ -439,7 +445,7 @@ def _build_final_stop(
         },
         "zones": [{"id": z["id"], "name": z["name"]} for z in zones],
         "segments": segments,
-        "meta": {"rebuild_count": 0},
+        "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": warnings,
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
     }

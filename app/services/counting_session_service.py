@@ -3,6 +3,8 @@
 Кнопки в панели:
   * «Почати підрахунок» — start_or_get: создаёт сессию и синхронно собирает data;
   * «Дорахувати»        — продолжение (сессия уже in_progress или skipped);
+                          відкриття сторінки звіряє трек дня і, якщо GPS
+                          змінився, пересобирает data зі збереженням чисел;
   * «Пропустити»        — skip_session: создаёт/обновляет сессию со status=skipped;
   * «Перерахувати»/«Скинути» — reset: пересобирает data, но переносит уже
      введённые count туда, где отрезок не изменился (умное скидання);
@@ -23,6 +25,7 @@ from app.models import CountingSession
 from app.services import counting_build_service
 from app.services import hybrid_counting_service as hybrid_svc
 from app.services import manual_chronology_service as manual_svc
+from app.services import track_service
 from app.utils.debug_log import debug_log
 
 # Допуск сдвига границ отрезка (сек) для переноса count при скиданні.
@@ -538,18 +541,47 @@ def set_status(db: Session, session: CountingSession, status: str) -> CountingSe
     return session
 
 
+def _copy_old_meta(old: dict, new: dict) -> None:
+    """Переносит служебную мету, не затирая отпечаток нового трека."""
+    old_meta = old.get("meta") or {}
+    if not old_meta:
+        return
+    meta = new.setdefault("meta", {})
+    fresh_fp = meta.get("track_fp")
+    for key, value in old_meta.items():
+        if key in ("track_fp", "rebuild_count"):
+            continue
+        meta[key] = value
+    if fresh_fp is not None:
+        meta["track_fp"] = fresh_fp
+
+
+def _remember_sync(new: dict, stats: dict) -> None:
+    new["_sync_stats"] = {
+        "kept": int(stats.get("kept") or 0),
+        "dropped": int(stats.get("dropped") or 0),
+        "warnings": list(stats.get("warnings") or []),
+    }
+
+
 def _merge_counts(old: dict | None, new: dict) -> dict:
-    """Переносит введённые count из старой data в новую (умное скидання)."""
+    """Переносит введённые числа из старой data в новую.
+
+    Совпадение ищется по паре остановок и времени интервала, не только по
+    seg_key: ночные точки часто меняют порядковый номер и время в ключе.
+    """
     if not old:
         return new
 
-    if old.get("meta"):
-        new.setdefault("meta", {}).update(old["meta"])
+    _copy_old_meta(old, new)
 
     if old.get("counter_choice"):
         new["counter_choice"] = True
 
     if hybrid_svc.is_hybrid(new):
+        _remember_sync(new, hybrid_svc.transfer_segment_values(
+            old.get("auto_segments"), new.get("auto_segments"), ("count",),
+        ))
         return hybrid_svc.merge_rebuild(old, new, _SEG_TIME_TOL)
 
     if manual_svc.is_manual(new):
@@ -565,48 +597,63 @@ def _merge_counts(old: dict | None, new: dict) -> dict:
         return new
 
     if new.get("kind") == FINAL_STOP_KIND:
-        old_by_key = {s.get("seg_key"): s for s in old.get("segments", [])}
-        for seg in new.get("segments", []):
-            prev = old_by_key.get(seg.get("seg_key"))
-            if not prev:
-                continue
-            if (
-                abs(int(prev.get("period_start_utc", 0)) - seg["period_start_utc"]) <= _SEG_TIME_TOL
-                and abs(int(prev.get("period_end_utc", 0)) - seg["period_end_utc"]) <= _SEG_TIME_TOL
-            ):
-                if prev.get("entered") is not None:
-                    seg["entered"] = prev["entered"]
-                if prev.get("exited") is not None:
-                    seg["exited"] = prev["exited"]
+        _remember_sync(new, hybrid_svc.transfer_segment_values(
+            old.get("segments"), new.get("segments"), ("entered", "exited"),
+        ))
         return new
 
-    old_by_key = {s.get("seg_key"): s for s in old.get("segments", [])}
-    for seg in new.get("segments", []):
-        prev = old_by_key.get(seg.get("seg_key"))
-        if not prev or prev.get("count") is None:
-            continue
-        if (
-            abs(int(prev.get("period_start_utc", 0)) - seg["period_start_utc"]) <= _SEG_TIME_TOL
-            and abs(int(prev.get("period_end_utc", 0)) - seg["period_end_utc"]) <= _SEG_TIME_TOL
-        ):
-            seg["count"] = prev["count"]
+    _remember_sync(new, hybrid_svc.transfer_segment_values(
+        old.get("segments"), new.get("segments"), ("count",),
+    ))
     return new
 
 
-def reset_session(
+def _take_sync_stats(merged: dict) -> dict:
+    stats = merged.pop("_sync_stats", None) or {}
+    return {
+        "kept": int(stats.get("kept") or 0),
+        "dropped": int(stats.get("dropped") or 0),
+        "warnings": list(stats.get("warnings") or []),
+    }
+
+
+def _unfilled_segments(data: dict) -> int:
+    if (data or {}).get("kind") == FINAL_STOP_KIND:
+        return len(final_stop_unfilled(data))
+    return sum(1 for seg in (data or {}).get("segments") or [] if seg.get("count") is None)
+
+
+def _track_sync_summary(stats: dict, unfilled: int) -> str:
+    text = f"Трек за день оновився. Збережено відрізків: {stats.get('kept', 0)}."
+    if unfilled:
+        text += f" Незаповнених: {unfilled}."
+    dropped = stats.get("dropped") or 0
+    if dropped:
+        text += f" Не перенесено: {dropped}."
+    return text
+
+
+def _apply_sync_warnings(merged: dict, stats: dict, *, announce: bool) -> None:
+    head: list[str] = []
+    if announce:
+        head.append(_track_sync_summary(stats, _unfilled_segments(merged)))
+    head.extend(stats.get("warnings") or [])
+    if not head:
+        return
+    merged["warnings"] = head + list(merged.get("warnings") or [])
+
+
+def _prepare_rebuild(
     db: Session,
     gps_db: Session,
     routes_db: Session,
     session: CountingSession,
     car,
     route_kind: str | None = None,
-) -> CountingSession:
-    """Пересобирает data, сохраняя уже введённые count на неизменённых отрезках.
-
-    route_kind (для авто з route_kind_chose) — новий тип підрахунку. Якщо він
-    відрізняється від поточного, вже введені числа не переносяться (структура data
-    інша: місто ↔ міжмісто).
-    """
+    *,
+    announce: bool = False,
+) -> tuple[dict, str]:
+    """Собирает новую data и переносит числа. Сессию не записывает."""
     old = load_data(session)
     if session.kind == FINAL_STOP_KIND:
         prev_kind = FINAL_STOP_KIND
@@ -631,15 +678,171 @@ def reset_session(
     )
     # Переносимо введені числа лише коли тип не змінився — інакше структура несумісна.
     merged = new if kind_changed else _merge_counts(old, new)
+    stats = _take_sync_stats(merged)
     merged = _preserve_counter_choice(session, merged)
     merged = _preserve_comment(session, merged)
     if build_kind != FINAL_STOP_KIND:
         merged = _apply_route_kind_choice(merged, car, build_kind)
     prev = (old or {}).get("meta", {}).get("rebuild_count", 0)
     merged.setdefault("meta", {})["rebuild_count"] = prev + 1
+    _apply_sync_warnings(merged, stats, announce=announce)
+    return merged, build_kind
+
+
+def _store_rebuilt(
+    db: Session, session: CountingSession, merged: dict, build_kind: str,
+) -> CountingSession:
     session.data = _dump(merged)
     session.kind = build_kind
     session.status = "in_progress"
     db.commit()
     db.refresh(session)
     return session
+
+
+def reset_session(
+    db: Session,
+    gps_db: Session,
+    routes_db: Session,
+    session: CountingSession,
+    car,
+    route_kind: str | None = None,
+) -> CountingSession:
+    """Пересобирает data, сохраняя уже введённые count на тех же временных отрезках.
+
+    route_kind (для авто з route_kind_chose) — новий тип підрахунку. Якщо він
+    відрізняється від поточного, вже введені числа не переносяться (структура data
+    інша: місто ↔ міжмісто).
+    """
+    merged, build_kind = _prepare_rebuild(
+        db, gps_db, routes_db, session, car, route_kind,
+    )
+    return _store_rebuilt(db, session, merged, build_kind)
+
+
+def _track_window(data: dict, car, day: date) -> tuple[int, int]:
+    window = data.get("window") or {}
+    if window.get("start_utc") is not None and window.get("end_utc") is not None:
+        return int(window["start_utc"]), int(window["end_utc"])
+    return counting_build_service._window_unix(car, day)
+
+
+def _legacy_track_same(data: dict, fp: dict) -> bool:
+    """Сессия без отпечатка: то же число точек и тот же конец трека — GPS не менялся."""
+    points = (data.get("track") or {}).get("points")
+    if points is None:
+        return False
+    try:
+        if int(points) != int(fp.get("n") or 0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    end = data.get("track_end_utc")
+    if end is not None and fp.get("t1") is not None:
+        try:
+            if int(end) != int(fp["t1"]):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _refresh_manual_track(
+    db: Session,
+    session: CountingSession,
+    data: dict,
+    track: dict,
+    source: str | None,
+    fp: dict,
+) -> None:
+    """Ручная хронология принадлежит оператору: обновляется только пробег трека."""
+    distance = track_service.track_distance_km(track)
+    data["distance_km"] = distance
+    prev = data.get("track") if isinstance(data.get("track"), dict) else {}
+    data["track"] = {
+        **prev,
+        "points": len(track.get("lat") or []),
+        "distance_km": distance,
+        "source": f"gps.{source}" if source else prev.get("source"),
+    }
+    data.setdefault("meta", {})["track_fp"] = fp
+    notice = (
+        f"Трек за день оновився (пробіг {distance:g} км). "
+        "Уже позначені ходки не змінювались."
+    )
+    warnings = [
+        w for w in (data.get("warnings") or [])
+        if not str(w).startswith("Трек за день оновився")
+    ]
+    data["warnings"] = [notice, *warnings]
+    save_progress(db, session, data=data)
+
+
+def refresh_session_if_track_changed(
+    db: Session,
+    gps_db: Session,
+    routes_db: Session,
+    session: CountingSession,
+    car,
+) -> None:
+    """Если GPS за день подсчёта изменился — пересобрать сессию, сохранив числа.
+
+    Город не трогает: там одно число на день. Пустой ответ GPS при уже
+    сохранённом треке не затирает сессию (обрыв связи, а не правка координат).
+    """
+    if session.status != "in_progress":
+        return
+    data = load_data(session) or {}
+    kind = data.get("kind") or session.kind
+    if kind == "city" or not getattr(car, "imei", None):
+        return
+    try:
+        start, end = _track_window(data, car, session.count_day)
+        track, source = track_service.get_day_track(gps_db, car.imei, start, end)
+        fp = track_service.track_fingerprint(track)
+    except Exception as exc:  # noqa: BLE001
+        debug_log(
+            "track refresh: fingerprint failed",
+            tag="intercity",
+            data={"car_id": getattr(car, "id", None), "error": str(exc)},
+        )
+        return
+
+    stored = (data.get("meta") or {}).get("track_fp")
+    if stored == fp:
+        return
+
+    stored_points = (data.get("track") or {}).get("points") or 0
+    try:
+        had_points = int(stored_points) > 0
+    except (TypeError, ValueError):
+        had_points = False
+    if fp.get("n") == 0 and had_points:
+        debug_log(
+            "track refresh skipped: empty track",
+            tag="intercity",
+            data={"car_id": car.id, "stored_points": stored_points},
+        )
+        return
+
+    if stored is None and _legacy_track_same(data, fp):
+        data.setdefault("meta", {})["track_fp"] = fp
+        save_progress(db, session, data=data)
+        return
+
+    if manual_svc.is_manual(data):
+        _refresh_manual_track(db, session, data, track, source, fp)
+        return
+
+    try:
+        merged, build_kind = _prepare_rebuild(
+            db, gps_db, routes_db, session, car, announce=True,
+        )
+        _store_rebuilt(db, session, merged, build_kind)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        debug_log(
+            "track refresh: rebuild failed",
+            tag="intercity",
+            data={"car_id": car.id, "error": str(exc)},
+        )

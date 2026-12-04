@@ -27,6 +27,7 @@ GNSS пишут парсеры (IO 69 у Teltonika, у остальных про
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from datetime import date, time, timedelta
@@ -233,6 +234,35 @@ def get_day_track(
     tracker_id, table = tracker
     track = fetch_track(gps_db, tracker_id, table, start_unix, end_unix)
     return track, table
+
+
+def track_fingerprint(track: dict) -> dict:
+    """Отпечаток сырого трека: число точек, края и хеш (время, широта, долгота).
+
+    Координаты округляются до 5 знаков (~1 м), чтобы дрожание float не считалось
+    правкой. Сравнивать нужно трек до дорисовки разрывов — в отпечаток входят
+    только точки, которые пришли из GPS.
+    """
+    times = track.get("time") or []
+    lats = track.get("lat") or []
+    lons = track.get("lon") or []
+    n = min(len(times), len(lats), len(lons))
+    digest = hashlib.sha1()
+    hashed = 0
+    first = last = None
+    for i in range(n):
+        try:
+            t = int(times[i])
+            la = round(float(lats[i]), 5)
+            lo = round(float(lons[i]), 5)
+        except (TypeError, ValueError):
+            continue
+        digest.update(f"{t}:{la:.5f}:{lo:.5f}\n".encode())
+        if first is None:
+            first = t
+        last = t
+        hashed += 1
+    return {"n": hashed, "t0": first, "t1": last, "h": digest.hexdigest()[:16]}
 
 
 def track_distance_km(

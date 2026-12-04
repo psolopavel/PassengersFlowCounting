@@ -39,6 +39,12 @@
             </div>
         </div>
 
+        {% if warnings %}
+        <div class="cc-notice" role="note">
+            {% for w in warnings %}{{ w }}{% if not loop.last %}<br>{% endif %}{% endfor %}
+        </div>
+        {% endif %}
+
         {% if is_final_stop %}
         <div class="cc-notice" role="note">
             Рахуйте лише кількість <strong>входів і виходів</strong> водія, персоналу транспорту або пасажирів,

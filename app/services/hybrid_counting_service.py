@@ -48,6 +48,8 @@
     chronology      — ходки вікон: [{uid, window_uid, from_left, ended_on_track,
                         route_id, route_name, closed, start_stop_id, end_stop_id,
                         marks: [{uid, utc, count_after, anchor?}]}];
+    run_edits       — об'єднання / розрізи ходок рахувальником
+                      (run_edit_service), застосовуються при зведенні;
     segments, route_periods — зведення авто- і ручних відрізків у форматі режиму
                       auto (source: "track" | "manual"), тому FIFO, зведення,
                       звіти та API працюють без змін.
@@ -61,6 +63,7 @@ from __future__ import annotations
 import secrets
 
 from app.services import manual_chronology_service as manual_svc
+from app.services import run_edit_service as run_edit_svc
 from app.services.route_match_service import (
     _order_predecessor,
     detect_route_periods_in_ranges,
@@ -819,19 +822,26 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
             if resolved["continues"]:
                 carry = (tid, window["right"]["block_uid"])
 
-    order = sorted(
-        (tid for tid in range(len(trip_segs)) if trip_segs[tid]),
-        key=lambda tid: min(s["period_start_utc"] for s in trip_segs[tid]),
+    runs = sorted(
+        (
+            {
+                "route_id": trip_routes[tid][0],
+                "route_name": trip_routes[tid][1],
+                "segs": sorted(trip_segs[tid], key=lambda s: s["period_start_utc"]),
+            }
+            for tid in range(len(trip_segs)) if trip_segs[tid]
+        ),
+        key=lambda run: run["segs"][0]["period_start_utc"],
     )
+    runs = run_edit_svc.apply_edits(runs, data.get("run_edits") or [])
     occurrences: dict[int, int] = {}
     segments: list[dict] = []
     periods: list[dict] = []
-    for number, tid in enumerate(order, start=1):
-        route_id, route_name = trip_routes[tid]
+    for number, run in enumerate(runs, start=1):
+        route_id, route_name, segs = run["route_id"], run["route_name"], run["segs"]
         occurrence = occurrences.get(route_id, 0) + 1
         occurrences[route_id] = occurrence
         trip_uid = f"h{number}"
-        segs = sorted(trip_segs[tid], key=lambda s: s["period_start_utc"])
         for seg in segs:
             seg["occurrence"] = occurrence
             seg["trip_uid"] = trip_uid
@@ -1259,6 +1269,7 @@ def merge_rebuild(old: dict | None, new: dict, time_tol: int) -> dict:
 
     chronology = kept
     carry_dismissals(old, new, chronology, time_tol)
+    new["run_edits"] = run_edit_svc.sanitize_edits(old.get("run_edits"))
     chronology = sanitize_chronology(chronology, new["windows"], new["routes_catalog"])
     if removed:
         removed.sort(key=lambda m: m["utc"])

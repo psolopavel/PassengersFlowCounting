@@ -25,6 +25,7 @@ from app.models import CountingSession
 from app.services import counting_build_service
 from app.services import hybrid_counting_service as hybrid_svc
 from app.services import manual_chronology_service as manual_svc
+from app.services import run_edit_service as run_edit_svc
 from app.services import track_service
 from app.utils.debug_log import debug_log
 
@@ -401,17 +402,22 @@ def save_hybrid(
     counts=None,
     chronology: list | None = None,
     dismissals: list | None = None,
+    run_edits: list | None = None,
     add_time_sec: int = 0,
 ) -> CountingSession:
     """Автосейв / фінальне збереження гібриду: count авто-відрізків + ходки вікон.
 
     counts / chronology = None — відповідна частина не змінюється.
     dismissals — які порожні проїзди не розрізають день (None — не чіпати).
+    run_edits — об'єднання / розрізи ходок (None — не чіпати).
     """
     data = load_data(session) or {}
-    if counts is not None or isinstance(chronology, list) or isinstance(dismissals, list):
+    if (counts is not None or isinstance(chronology, list) or isinstance(dismissals, list)
+            or isinstance(run_edits, list)):
         if counts is not None:
             hybrid_svc.apply_counts(data, counts)
+        if isinstance(run_edits, list):
+            data["run_edits"] = run_edit_svc.sanitize_edits(run_edits)
         if isinstance(chronology, list):
             chronology = list(chronology)
         else:

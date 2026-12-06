@@ -41,6 +41,9 @@ const windows = (cfg.windows || []).slice().sort((a, b) => a.start_utc - b.start
 const windowById = new Map(windows.map((w) => [w.uid, w]));
 // Порожні проїзди, які рахувальник прибрав: вони більше не розрізають день.
 let dismissals = (cfg.blockDismissals || []).map((d) => ({ ...d }));
+// Об'єднання / розрізи ходок рахувальником: [{action: "join"|"split", route_id, utc}].
+let runEdits = (cfg.runEdits || []).map((e) => ({ ...e }));
+const EDIT_TOL_SEC = Number(cfg.runEditTolSec) || 300;
 const autoSegs = (cfg.autoSegments || []).map((s) => ({ ...s }))
     .sort((a, b) => a.period_start_utc - b.period_start_utc);
 const autoByKey = new Map(autoSegs.map((s) => [s.seg_key, s]));
@@ -714,6 +717,77 @@ function joinWindow(w) {
     player.flushAutosave(false);
 }
 
+// ── об'єднання / розрізи ходок (правила — run_edit_service.py) ───────
+
+const nearestEdit = (action, routeId, utc) => {
+    let best = null;
+    for (const e of runEdits) {
+        if (e.action !== action || e.route_id !== routeId || Math.abs(e.utc - utc) > EDIT_TOL_SEC) continue;
+        if (!best || Math.abs(e.utc - utc) < Math.abs(best.utc - utc)) best = e;
+    }
+    return best;
+};
+
+/** Маршрут ходки, що йде безпосередньо перед блоком (лише те, що дає відрізки). */
+function prevRunRoute(block, visible) {
+    let best = null;
+    const consider = (utc, routeId) => {
+        if (utc < block.start_utc && (!best || utc > best.utc)) best = { utc, routeId };
+    };
+    for (const b of blocks) {
+        const segs = visible.filter((s) => s.block_uid === b.uid);
+        if (b !== block && segs.length) consider(segs[0].period_start_utc, b.route_id);
+    }
+    for (const t of trips) {
+        if (!endedOnTrack(t) && resolveTrip(t) && tripSegments(t).length) consider(tripStart(t), t.route_id);
+    }
+    return best ? best.routeId : null;
+}
+
+/** Стан об'єднання блоку з попередньою ходкою: {joined, edit, utc} або null (нема з чим). */
+function blockJoin(block, visible) {
+    const segs = visible.filter((s) => s.block_uid === block.uid);
+    if (!segs.length || continuedBlocks().has(block.uid)) return null;
+    if (prevRunRoute(block, visible) !== block.route_id) return null;
+    const utc = segs[0].period_start_utc;
+    const edit = nearestEdit("join", block.route_id, utc);
+    return { joined: !!edit, edit, utc };
+}
+
+function toggleBlockJoin(block) {
+    const state = blockJoin(block, visibleAutoSegs());
+    if (!state) return;
+    if (state.joined) {
+        runEdits = runEdits.filter((e) => e !== state.edit);
+    } else {
+        const name = routeName(block.route_id, block.route_name);
+        const question = `Це одна ходка «${name}» з попередньою? `
+            + "У звіті й виручці вони стануть одним рейсом. Розділити можна тут же.";
+        if (!window.confirm(question)) return;
+        runEdits.push({ action: "join", route_id: block.route_id, utc: state.utc });
+    }
+    changed();
+    player.flushAutosave(false);
+}
+
+/** Розріз ходки перед авто-відрізком (не на першому відрізку ходки). */
+function segSplit(seg, block, index) {
+    if (index === 0 && !continuedBlocks().has(block.uid)) return null;
+    return { edit: nearestEdit("split", seg.route_id, seg.period_start_utc) };
+}
+
+function toggleSegSplit(seg, block, index) {
+    const state = segSplit(seg, block, index);
+    if (!state) return;
+    if (state.edit) {
+        runEdits = runEdits.filter((e) => e !== state.edit);
+    } else {
+        runEdits.push({ action: "split", route_id: seg.route_id, utc: seg.period_start_utc });
+    }
+    changed();
+    player.flushAutosave(false);
+}
+
 /** Склеює вікна обабіч порожнього проїзду. true — розріз прибрано. */
 function collapseEmptyEnded(trip, block) {
     const after = windowOf(trip);
@@ -1213,12 +1287,60 @@ function blockEl(block, visible) {
         `<span class="cc-trip-name">${escapeHtml(routeName(block.route_id, block.route_name))}</span>`
         + `<span class="cc-trip-meta">${done}/${segs.length}</span>`;
     el.appendChild(head);
-    for (const seg of segs) {
+    const join = blockJoin(block, visible);
+    if (join && join.joined) {
+        el.appendChild(runNote("Продовження попередньої ходки — один рейс у звіті", "Розділити",
+            "Рахувати окремою ходкою", () => toggleBlockJoin(block)));
+    } else if (join && !readOnly) {
+        const joinBtn = document.createElement("button");
+        joinBtn.type = "button";
+        joinBtn.className = "cm-end-on-track";
+        joinBtn.textContent = "Об'єднати з попередньою ходкою";
+        joinBtn.title = "Попередня ходка того ж маршруту і ця — один рейс (у звіті й виручці)";
+        joinBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleBlockJoin(block); });
+        el.appendChild(joinBtn);
+    }
+    segs.forEach((seg, index) => {
         const item = autoSel(seg);
+        const split = segSplit(seg, block, index);
+        if (split && split.edit) {
+            el.appendChild(runNote("Тут починається нова ходка", "Об'єднати",
+                "Повернути відрізок у попередню ходку", () => toggleSegSplit(seg, block, index)));
+        }
         el.appendChild(segButton(item, seg.from_stop.name, seg.to_stop.name,
             seg.period_start_utc, seg.period_end_utc, () => selectAuto(seg.seg_key)));
-    }
+        if (split && !split.edit && !readOnly && isSelected(item)) {
+            const row = document.createElement("div");
+            row.className = "cm-edit";
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "cm-end-on-track";
+            btn.textContent = "Нова ходка з цього відрізка";
+            btn.title = "Рейс закінчився на попередній зупинці: далі рахувати окремою ходкою";
+            btn.addEventListener("click", (e) => { e.stopPropagation(); toggleSegSplit(seg, block, index); });
+            row.appendChild(btn);
+            el.appendChild(row);
+        }
+    });
     return el;
+}
+
+function runNote(text, actionText, actionTitle, onAction) {
+    const row = document.createElement("div");
+    row.className = "ch-ended ch-run-note";
+    const span = document.createElement("span");
+    span.textContent = text;
+    row.appendChild(span);
+    if (!readOnly) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cm-end-on-track cm-end-on-track-back";
+        btn.textContent = actionText;
+        btn.title = actionTitle;
+        btn.addEventListener("click", (e) => { e.stopPropagation(); onAction(); });
+        row.appendChild(btn);
+    }
+    return row;
 }
 
 function tripEl(trip, w) {
@@ -1504,7 +1626,13 @@ const player = new MultiCamPlayer({
     sourcePriority: cfg.sourcePriority,
     drawOverlay,
     buildPayload(pendingSec) {
-        return { ...payloadBase(pendingSec), counts: countsPayload(), chronology: chronologyPayload(), dismissals: dismissalsPayload() };
+        return {
+            ...payloadBase(pendingSec),
+            counts: countsPayload(),
+            chronology: chronologyPayload(),
+            dismissals: dismissalsPayload(),
+            run_edits: runEdits.map((e) => ({ ...e })),
+        };
     },
 });
 

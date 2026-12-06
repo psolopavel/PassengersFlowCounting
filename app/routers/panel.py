@@ -23,6 +23,7 @@ from app.services import manual_chronology_service as manual_svc
 from app.services import panel_service as svc
 from app.services import route_check_service
 from app.services import routes_viewer_service
+from app.services import run_edit_service as run_edit_svc
 from app.services import summary_service
 from app.services.counting_session_service import count_type_for_panel
 from app.services.schedule_service import normalize_type
@@ -279,6 +280,8 @@ def count_view(
             config["windows"] = data.get("windows") or []
             config["chronology"] = data.get("chronology") or []
             config["blockDismissals"] = data.get("block_dismissals") or []
+            config["runEdits"] = data.get("run_edits") or []
+            config["runEditTolSec"] = run_edit_svc.EDIT_TOL_SEC
             config["dataEndUtc"] = data.get("data_end_utc")
             config["trackStartUtc"] = data.get("track_start_utc")
             config["trackEndUtc"] = data.get("track_end_utc")
@@ -461,6 +464,7 @@ async def count_intercity_save(
             counts=counts,
             chronology=chronology,
             dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
+            run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
             add_time_sec=int(body.get("add_time_sec") or 0),
         )
         errors = hybrid_svc.validate_for_ready(css.load_data(session), max_people)
@@ -971,6 +975,7 @@ async def count_save(
             counts=counts,
             chronology=chronology,
             dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
+            run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
             add_time_sec=int(body.get("add_time_sec") or 0),
         )
     elif kind == "intercity" and manual_svc.is_manual(data):

@@ -1735,6 +1735,11 @@ button.session-comment-trigger.has-comment::after {
     margin: 0;
 }
 
+.ch-run-note {
+    padding: 2px 6px 6px;
+    border-left: 2px solid var(--accent);
+}
+
 .cm-trip-end {
     display: flex;
     justify-content: space-between;

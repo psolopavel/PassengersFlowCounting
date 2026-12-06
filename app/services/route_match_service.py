@@ -61,6 +61,12 @@ REVERSAL_JITTER_M = 30
 BOOTSTRAP_WINDOW_M = 1000
 # Доля точек bootstrap-окна в коридоре, ниже которой маршрут не кандидат.
 MIN_BOOTSTRAP_COVERAGE = 0.5
+# Кандидаты, прослеженные не короче этой доли от самого длинного, считаются
+# равными по длине — между ними решают зоны и близость.
+FOLLOW_TIE_RATIO = 0.9
+# Склейка проездов: следующий начался не позже этого (сек) после конца
+# предыдущего, и маршрут следующего ведёт трек через оба куска.
+CONTINUATION_MAX_GAP_SEC = 180
 
 # Повторный заход в радиус остановки ближе этого по времени (сек) — тот же
 # визит (дребезг GPS на границе радиуса), а не два отдельных проезда.
@@ -563,7 +569,8 @@ def _bootstrap(
 ) -> tuple[int | None, float, dict]:
     """Выбирает маршрут нового проезда с точки start_i.
 
-    Приоритет: число зон → длина следования → близость. Когда на старте
+    Приоритет: длина следования (с допуском FOLLOW_TIE_RATIO) → число зон →
+    длина → близость. Когда на старте
     подходит НЕСКОЛЬКО маршрутов (общий участок до развилки, например
     «Одеса-Дачне» и «АС Старосінна-Усатове» до Клеверного мосту), различить их
     по близости на старте нельзя — путь идентичен. Поэтому «прослеживаем»
@@ -597,7 +604,14 @@ def _bootstrap(
             )
             follow_len = len(pts)
         follow_by_ridx[r_idx] = follow_len
-        key = (ev["zone_count"], follow_len, -ev["mean_lateral"])
+    # Зона конечной на общем участке не должна перебивать маршрут, по которому
+    # машина реально едет дальше. Зоны решают, только если длины почти равны
+    # (короткий рейс с разворотом на конечной обрывается на обоих маршрутах).
+    longest = max(follow_by_ridx.values(), default=0)
+    for r_idx, ev in viable:
+        follow_len = follow_by_ridx[r_idx]
+        near_longest = follow_len >= longest * FOLLOW_TIE_RATIO
+        key = (near_longest, ev["zone_count"], follow_len, -ev["mean_lateral"])
         if best_key is None or key > best_key:
             best_key = key
             best_idx = r_idx
@@ -687,6 +701,57 @@ def _valid_pass(track: dict, pts: list[int]) -> bool:
     return times[pts[-1]] - times[pts[0]] >= settings.route_min_period_sec
 
 
+def _continuation(
+    track: dict, routes: list[dict], a: dict, b: dict, end_i: int | None,
+) -> dict | None:
+    """Проезд b продолжает a по своему маршруту → один проезд по маршруту b.
+
+    Так общий участок (до развилки или до конечной короткого маршрута) не
+    остаётся за маршрутом, выбранным на старте, если машина поехала дальше по
+    другому. Разворот в конце a — настоящая конечная, не склеиваем.
+    """
+    if a["break"] != "left_corridor" or a["route_idx"] == b["route_idx"]:
+        return None
+    times = track["time"]
+    if times[b["pts"][0]] - times[a["pts"][-1]] > CONTINUATION_MAX_GAP_SEC:
+        return None
+    route = routes[b["route_idx"]]
+    start = a["pts"][0]
+    seed = project_point_on_polyline(
+        track["lat"][start], track["lon"][start],
+        route["points"], route["segment_lengths"],
+    )
+    if seed is None or seed["distance"] > settings.route_corridor_m:
+        return None
+    last = b["pts"][-1]
+    pts, _resume, _reason, alongs = _follow_route(
+        track, route, start, seed["along"], last if end_i is None else min(last, end_i),
+    )
+    if pts[-1] < last or alongs[-1] <= alongs[0]:
+        return None
+    return {
+        "route_idx": b["route_idx"],
+        "pts": pts,
+        "alongs": alongs,
+        "break": b["break"],
+        "candidates": b.get("candidates") or [],
+        "merged_from": (a.get("merged_from") or []) + [routes[a["route_idx"]]["id"]],
+    }
+
+
+def _merge_continuations(
+    track: dict, routes: list[dict], passes: list[dict], end_i: int | None = None,
+) -> list[dict]:
+    out: list[dict] = []
+    for p in passes:
+        merged = _continuation(track, routes, out[-1], p, end_i) if out else None
+        if merged is not None:
+            out[-1] = merged
+        else:
+            out.append(p)
+    return out
+
+
 def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
     """Периоды проездов: ведём трек по маршрутам оконным курсором.
 
@@ -708,9 +773,9 @@ def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
         if r_idx is None:
             i += 1
             continue
-        pts, resume_i, reason, _alongs = _follow_route(track, routes[r_idx], i, seed)
+        pts, resume_i, reason, alongs = _follow_route(track, routes[r_idx], i, seed)
         if _valid_pass(track, pts):
-            passes.append({"route_idx": r_idx, "point_indices": pts})
+            passes.append({"route_idx": r_idx, "pts": pts, "alongs": alongs, "break": reason})
             boot_diag.append({
                 **diag,
                 "picked_route_id": routes[r_idx]["id"],
@@ -723,12 +788,14 @@ def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
             resume_i = i + 1
         i = resume_i
 
+    passes = _merge_continuations(track, routes, passes)
+
     occ: dict[int, int] = {}
     result: list[dict] = []
     for p in passes:
         route = routes[p["route_idx"]]
         occ[route["id"]] = occ.get(route["id"], 0) + 1
-        pts = p["point_indices"]
+        pts = p["pts"]
         result.append({
             "route_idx": p["route_idx"],
             "route_id": route["id"],
@@ -737,6 +804,7 @@ def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
             "end_utc": int(times[pts[-1]]),
             "occurrence": occ[route["id"]],
             "point_indices": pts,
+            "merged_from": p.get("merged_from") or [],
         })
 
     debug_log(
@@ -759,6 +827,7 @@ def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
                     "end_utc": p["end_utc"],
                     "start_hh": _fmt_utc(p["start_utc"]),
                     "end_hh": _fmt_utc(p["end_utc"]),
+                    "merged_from": p["merged_from"],
                 }
                 for p in result
             ],
@@ -784,30 +853,42 @@ def detect_route_periods_in_ranges(
     for range_from, range_to in ranges:
         i = int(range_from)
         end = int(range_to)
+        passes: list[dict] = []
         while i <= end:
-            r_idx, seed, _diag = _bootstrap(track, routes, i, end)
+            r_idx, seed, diag = _bootstrap(track, routes, i, end)
             if r_idx is None:
                 i += 1
                 continue
             route = routes[r_idx]
             pts, resume_i, reason, alongs = _follow_route(track, route, i, seed, end)
             if _valid_pass(track, pts):
-                periods.append({
+                passes.append({
                     "route_idx": r_idx,
-                    "route_id": route["id"],
-                    "start_index": pts[0],
-                    "end_index": pts[-1],
-                    "start_utc": int(times[pts[0]]),
-                    "end_utc": int(times[pts[-1]]),
-                    "along_start": alongs[0],
-                    "along_end": alongs[-1],
-                    "points": len(pts),
-                    "point_indices": pts,
+                    "pts": pts,
+                    "alongs": alongs,
                     "break": reason,
+                    "candidates": diag.get("candidates") or [],
                 })
             if resume_i <= i:
                 resume_i = i + 1
             i = resume_i
+        for p in _merge_continuations(track, routes, passes, end):
+            pts = p["pts"]
+            periods.append({
+                "route_idx": p["route_idx"],
+                "route_id": routes[p["route_idx"]]["id"],
+                "start_index": pts[0],
+                "end_index": pts[-1],
+                "start_utc": int(times[pts[0]]),
+                "end_utc": int(times[pts[-1]]),
+                "along_start": p["alongs"][0],
+                "along_end": p["alongs"][-1],
+                "points": len(pts),
+                "point_indices": pts,
+                "break": p["break"],
+                "candidates": p["candidates"],
+                "merged_from": p.get("merged_from") or [],
+            })
 
     debug_log(
         "detect_route_periods_in_ranges",
@@ -823,6 +904,11 @@ def detect_route_periods_in_ranges(
                     "end_hh": _fmt_utc(p["end_utc"]),
                     "points": p["points"],
                     "break": p["break"],
+                    "merged_from": p["merged_from"],
+                    # Без маршрутів, які взагалі не лягли в коридор: рядок логу обрізається на 8000 символів.
+                    "candidates": [
+                        c for c in p["candidates"] if c.get("reject") != "no_corridor_pts"
+                    ],
                 }
                 for p in periods
             ],

@@ -694,6 +694,7 @@ def _prepare_rebuild(
     new = counting_build_service.build_data(
         db, gps_db, routes_db, car, session.count_day,
         kind=build_kind, mode=build_mode,
+        route_overrides=(old or {}).get("route_overrides") if build_mode else None,
     )
     # Переносимо введені числа лише коли тип не змінився — інакше структура несумісна.
     merged = new if kind_changed else _merge_counts(old, new)
@@ -735,6 +736,40 @@ def reset_session(
     """
     merged, build_kind = _prepare_rebuild(
         db, gps_db, routes_db, session, car, route_kind,
+    )
+    return _store_rebuilt(db, session, merged, build_kind)
+
+
+def set_route_override(
+    db: Session,
+    gps_db: Session,
+    routes_db: Session,
+    session: CountingSession,
+    car,
+    *,
+    start_utc: int,
+    end_utc: int,
+    route_id: int | None,
+) -> CountingSession:
+    """Маршрут ходки гібриду на [start_utc, end_utc], вибраний рахувальником.
+
+    route_id=None — повернути автоматичне визначення. Перекриті інтервали
+    замінюються. Блоки будуються з треку, тож day пересобирається з переносом чисел.
+    """
+    data = load_data(session) or {}
+    overrides = [
+        o for o in data.get("route_overrides") or []
+        if o.get("end_utc", 0) < start_utc or o.get("start_utc", 0) > end_utc
+    ]
+    if route_id is not None:
+        overrides.append({"route_id": int(route_id), "start_utc": int(start_utc), "end_utc": int(end_utc)})
+    data["route_overrides"] = hybrid_svc.sanitize_route_overrides(overrides)
+    save_progress(db, session, data=data)
+    merged, build_kind = _prepare_rebuild(db, gps_db, routes_db, session, car)
+    debug_log(
+        "set_route_override",
+        tag="intercity",
+        data={"session_id": session.id, "route_overrides": merged.get("route_overrides")},
     )
     return _store_rebuilt(db, session, merged, build_kind)
 

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 
 from sqlalchemy import bindparam, text
@@ -712,6 +713,8 @@ def _continuation(
     """
     if a["break"] != "left_corridor" or a["route_idx"] == b["route_idx"]:
         return None
+    if a.get("forced") or b.get("forced"):
+        return None
     times = track["time"]
     if times[b["pts"][0]] - times[a["pts"][-1]] > CONTINUATION_MAX_GAP_SEC:
         return None
@@ -837,30 +840,65 @@ def detect_route_periods(track: dict, routes: list[dict]) -> list[dict]:
     return result
 
 
+def _forced_spans(track: dict, routes: list[dict], forced: list[dict] | None) -> list[list]:
+    """Маршрути, вибрані рахувальником: [[from_i, to_i, route_idx, used], ...] за часом."""
+    times = track["time"]
+    idx_by_id = {r["id"]: k for k, r in enumerate(routes)}
+    spans: list[list] = []
+    for f in forced or []:
+        r_idx = idx_by_id.get(f.get("route_id"))
+        if r_idx is None:
+            continue
+        lo = bisect_left(times, f["start_utc"])
+        hi = bisect_right(times, f["end_utc"]) - 1
+        if lo <= hi:
+            spans.append([lo, hi, r_idx, False])
+    spans.sort(key=lambda s: s[0])
+    return spans
+
+
 def detect_route_periods_in_ranges(
-    track: dict, routes: list[dict], ranges: list[tuple[int, int]]
+    track: dict, routes: list[dict], ranges: list[tuple[int, int]],
+    forced: list[dict] | None = None,
 ) -> list[dict]:
     """Проезды только ВНУТРИ кусков трека [from, to] (включительно).
 
     Для починки трека по контексту (gap_context_service): проезд не может
     перескочить через разрыв, иначе стоянка + скачок склеиваются в один
     «проезд вперёд» и контекст до/после разрыва теряется.
+
+    forced — [{route_id, start_utc, end_utc}]: маршрут ходки, вибраний
+    рахувальником. Поки на цьому часі не знайдено проїзд по ньому, інші
+    маршрути час не забирають; знайдений проїзд не довший за інтервал і не
+    склеюється з сусідами. Далі — звичайний пошук.
     Возвращает [{'route_idx','route_id','start_index','end_index','start_utc',
-    'end_utc','along_start','along_end','points','point_indices','break'}].
+    'end_utc','along_start','along_end','points','point_indices','break','forced'}].
     """
     times = track["time"]
+    spans = _forced_spans(track, routes, forced)
     periods: list[dict] = []
     for range_from, range_to in ranges:
         i = int(range_from)
         end = int(range_to)
         passes: list[dict] = []
         while i <= end:
-            r_idx, seed, diag = _bootstrap(track, routes, i, end)
-            if r_idx is None:
-                i += 1
-                continue
+            span = next((s for s in spans if not s[3] and s[0] <= i <= s[1]), None)
+            if span is not None:
+                stop = min(end, span[1])
+                found, seed, diag = _bootstrap(track, [routes[span[2]]], i, stop)
+                if found is None:
+                    i += 1
+                    continue
+                r_idx = span[2]
+            else:
+                nxt = next((s[0] for s in spans if not s[3] and s[0] > i), None)
+                stop = end if nxt is None else min(end, nxt - 1)
+                r_idx, seed, diag = _bootstrap(track, routes, i, stop)
+                if r_idx is None:
+                    i += 1
+                    continue
             route = routes[r_idx]
-            pts, resume_i, reason, alongs = _follow_route(track, route, i, seed, end)
+            pts, resume_i, reason, alongs = _follow_route(track, route, i, seed, stop)
             if _valid_pass(track, pts):
                 passes.append({
                     "route_idx": r_idx,
@@ -868,7 +906,10 @@ def detect_route_periods_in_ranges(
                     "alongs": alongs,
                     "break": reason,
                     "candidates": diag.get("candidates") or [],
+                    "forced": span is not None,
                 })
+                if span is not None:
+                    span[3] = True
             if resume_i <= i:
                 resume_i = i + 1
             i = resume_i
@@ -888,6 +929,7 @@ def detect_route_periods_in_ranges(
                 "break": p["break"],
                 "candidates": p["candidates"],
                 "merged_from": p.get("merged_from") or [],
+                "forced": bool(p.get("forced")),
             })
 
     debug_log(
@@ -905,6 +947,7 @@ def detect_route_periods_in_ranges(
                     "points": p["points"],
                     "break": p["break"],
                     "merged_from": p["merged_from"],
+                    "forced": p["forced"],
                     # Без маршрутів, які взагалі не лягли в коридор: рядок логу обрізається на 8000 символів.
                     "candidates": [
                         c for c in p["candidates"] if c.get("reject") != "no_corridor_pts"

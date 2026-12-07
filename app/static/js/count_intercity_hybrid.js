@@ -770,10 +770,20 @@ function toggleBlockJoin(block) {
     player.flushAutosave(false);
 }
 
-/** Розріз ходки перед авто-відрізком (не на першому відрізку ходки). */
+/** Розріз ходки перед авто-відрізком (не на першому відрізку ходки).
+ * Розріз належить лише найближчому до нього відрізку: сусідні відрізки коротші за допуск. */
 function segSplit(seg, block, index) {
     if (index === 0 && !continuedBlocks().has(block.uid)) return null;
-    return { edit: nearestEdit("split", seg.route_id, seg.period_start_utc) };
+    const same = visibleAutoSegs().filter((s) => s.route_id === seg.route_id);
+    const edit = runEdits.find((e) => {
+        if (e.action !== "split" || e.route_id !== seg.route_id) return false;
+        if (Math.abs(e.utc - seg.period_start_utc) > EDIT_TOL_SEC) return false;
+        const nearest = same.reduce((best, s) => (
+            Math.abs(s.period_start_utc - e.utc) < Math.abs(best.period_start_utc - e.utc) ? s : best
+        ), seg);
+        return nearest === seg;
+    }) || null;
+    return { edit };
 }
 
 function toggleSegSplit(seg, block, index) {
@@ -786,6 +796,82 @@ function toggleSegSplit(seg, block, index) {
     }
     changed();
     player.flushAutosave(false);
+}
+
+// ── маршрут ходки, вибраний рахувальником (route_overrides) ──────────
+
+/** Час частини блоку з відрізком index: до наступного розрізу або до наступного проїзду. */
+function pieceSpan(block, segs, index) {
+    let a = 0;
+    for (let k = 1; k <= index; k++) if ((segSplit(segs[k], block, k) || {}).edit) a = k;
+    let b = segs.length;
+    for (let k = index + 1; k < segs.length; k++) {
+        if ((segSplit(segs[k], block, k) || {}).edit) { b = k; break; }
+    }
+    const start = segs[a].period_start_utc;
+    if (b < segs.length) return { start, end: segs[b].period_start_utc - 1 };
+    const nextStarts = blocks
+        .filter((x) => x !== block && !x.dismissed && x.start_utc > block.start_utc)
+        .map((x) => Math.min(x.start_utc, ...autoSegs.filter((s) => s.block_uid === x.uid).map((s) => s.period_start_utc)));
+    const end = nextStarts.length ? Math.min(...nextStarts) - 1 : (cfg.dataEndUtc || block.end_utc);
+    return { start, end: Math.max(end, segs[segs.length - 1].period_end_utc) };
+}
+
+function overrideOf(block) {
+    if (!block.forced) return null;
+    return (cfg.routeOverrides || []).find((o) => o.route_id === block.route_id
+        && o.start_utc <= block.end_utc && o.end_utc >= block.start_utc) || null;
+}
+
+async function changeRoute(span, routeId) {
+    const what = routeId === null
+        ? "Повернути маршрут, визначений програмою"
+        : `Змінити маршрут ходки ${clockHm(span.start)}–${clockHm(span.end)} на «${routeName(routeId)}»`;
+    const question = `${what}? Відрізки буде перебудовано за треком і сторінка перезавантажиться. `
+        + "Введені числа перенесуться туди, де збігаються зупинки й час.";
+    if (!window.confirm(question)) return false;
+    syncCountInput();
+    $("ccSaveState").textContent = "Перебудова ходки…";
+    try {
+        const resp = await fetch(cfg.routeOverrideUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                ...payloadBase(player.takePendingTimeSec()),
+                counts: countsPayload(),
+                chronology: chronologyPayload(),
+                dismissals: dismissalsPayload(),
+                run_edits: runEdits.map((e) => ({ ...e })),
+                start_utc: span.start,
+                end_utc: span.end,
+                route_id: routeId,
+            }),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok || !j.ok) throw new Error(j.error || resp.status);
+        window.location.reload();
+        return true;
+    } catch (e) {
+        fail("Маршрут не змінено: " + (e.message || e));
+        return false;
+    }
+}
+
+function routeEditSelect(block, segs, index) {
+    const select = document.createElement("select");
+    select.className = "cm-edit-route";
+    select.title = "Маршрут ходки: якщо програма визначила його неправильно";
+    select.setAttribute("aria-label", "Маршрут ходки");
+    const choices = routes.some((r) => r.id === block.route_id) ? routes : [routeById.get(block.route_id), ...routes];
+    select.innerHTML = choices.filter(Boolean).map((r) => optionHtml(r, r.name)).join("");
+    select.value = String(block.route_id);
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", async () => {
+        const routeId = Number(select.value);
+        if (routeId === block.route_id) return;
+        if (!(await changeRoute(pieceSpan(block, segs, index), routeId))) select.value = String(block.route_id);
+    });
+    return select;
 }
 
 /** Склеює вікна обабіч порожнього проїзду. true — розріз прибрано. */
@@ -1287,6 +1373,11 @@ function blockEl(block, visible) {
         `<span class="cc-trip-name">${escapeHtml(routeName(block.route_id, block.route_name))}</span>`
         + `<span class="cc-trip-meta">${done}/${segs.length}</span>`;
     el.appendChild(head);
+    const override = overrideOf(block);
+    if (override) {
+        el.appendChild(runNote("Маршрут вибрано вручну", "Повернути", "Повернути маршрут, визначений програмою",
+            () => changeRoute({ start: override.start_utc, end: override.end_utc }, null)));
+    }
     const join = blockJoin(block, visible);
     if (join && join.joined) {
         el.appendChild(runNote("Продовження попередньої ходки — один рейс у звіті", "Розділити",
@@ -1304,21 +1395,26 @@ function blockEl(block, visible) {
         const item = autoSel(seg);
         const split = segSplit(seg, block, index);
         if (split && split.edit) {
-            el.appendChild(runNote("Тут починається нова ходка", "Об'єднати",
-                "Повернути відрізок у попередню ходку", () => toggleSegSplit(seg, block, index)));
+            el.appendChild(runNote(`Ходку розділено: новий рейс з «${seg.from_stop.name}»`, "Об'єднати",
+                "Прибрати розділення: рахувати одним рейсом з попередніми відрізками",
+                () => toggleSegSplit(seg, block, index)));
         }
         el.appendChild(segButton(item, seg.from_stop.name, seg.to_stop.name,
             seg.period_start_utc, seg.period_end_utc, () => selectAuto(seg.seg_key)));
-        if (split && !split.edit && !readOnly && isSelected(item)) {
+        if (!readOnly && isSelected(item)) {
             const row = document.createElement("div");
             row.className = "cm-edit";
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "cm-end-on-track";
-            btn.textContent = "Нова ходка з цього відрізка";
-            btn.title = "Рейс закінчився на попередній зупинці: далі рахувати окремою ходкою";
-            btn.addEventListener("click", (e) => { e.stopPropagation(); toggleSegSplit(seg, block, index); });
-            row.appendChild(btn);
+            row.appendChild(routeEditSelect(block, segs, index));
+            if (split && !split.edit) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "cm-end-on-track";
+                btn.textContent = `Розділити ходку на «${seg.from_stop.name}»`;
+                btn.title = `Рейс закінчився на «${seg.from_stop.name}»: пасажири виходять тут, `
+                    + "далі рахувати окремим рейсом того ж маршруту";
+                btn.addEventListener("click", (e) => { e.stopPropagation(); toggleSegSplit(seg, block, index); });
+                row.appendChild(btn);
+            }
             el.appendChild(row);
         }
     });
@@ -1673,6 +1769,7 @@ async function save() {
                 counts: countsPayload(),
                 chronology: chronologyPayload(),
                 dismissals: dismissalsPayload(),
+                run_edits: runEdits.map((e) => ({ ...e })),
             }),
         });
         const j = await resp.json();

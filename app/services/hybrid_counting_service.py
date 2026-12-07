@@ -38,7 +38,7 @@
     data_end_utc    — далі цього часу даних немає (кінець дня або момент збору);
     track_start_utc, track_end_utc — межі треку дня;
     auto_blocks     — [{uid, route_id, route_name, start_utc, end_utc,
-                        first_stop_id, last_stop_id, fresh, complete}];
+                        first_stop_id, last_stop_id, fresh, complete, forced}];
     auto_segments   — відрізки з треку (count вводить рахувальник) з block_uid;
                       assumed_start — ведучий відрізок, відкидається, коли в
                       блок переходить ходка вікна;
@@ -50,6 +50,9 @@
                         marks: [{uid, utc, count_after, anchor?}]}];
     run_edits       — об'єднання / розрізи ходок рахувальником
                       (run_edit_service), застосовуються при зведенні;
+    route_overrides — маршрути ходок, вибрані рахувальником:
+                      [{route_id, start_utc, end_utc}]; діють при збірці блоків
+                      (блок з такого проїзду має forced: true);
     segments, route_periods — зведення авто- і ручних відрізків у форматі режиму
                       auto (source: "track" | "manual"), тому FIFO, зведення,
                       звіти та API працюють без змін.
@@ -407,12 +410,34 @@ def _window(left: dict | None, right: dict | None, reason: str,
     }
 
 
+def sanitize_route_overrides(raw) -> list[dict]:
+    """Маршрути ходок, вибрані рахувальником: [{route_id, start_utc, end_utc}] за часом,
+    без перекриттів (пізніше доданий інтервал перемагає)."""
+    items: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            route_id = int(item.get("route_id"))
+            start, end = int(item.get("start_utc")), int(item.get("end_utc"))
+        except (TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        items = [o for o in items if o["end_utc"] < start or o["start_utc"] > end]
+        items.append({"route_id": route_id, "start_utc": start, "end_utc": end})
+    items.sort(key=lambda o: o["start_utc"])
+    return items
+
+
 def build_parts(
     track: dict, routes: list[dict], catalog: list[dict],
     day_start: int, data_end: int,
+    route_overrides: list[dict] | None = None,
 ) -> dict:
     """Блоки з треку, їхні відрізки і вікна ручної розмітки між ними.
 
+    route_overrides — маршрути ходок, вибрані рахувальником (sanitize_route_overrides).
     -> {"auto_blocks", "auto_segments", "windows"}.
     """
     times = [int(t) for t in track.get("time") or []]
@@ -423,7 +448,9 @@ def build_parts(
 
     periods = []
     if routes and n >= 2:
-        periods = detect_route_periods_in_ranges(track, routes, _ranges(n, gaps))
+        periods = detect_route_periods_in_ranges(
+            track, routes, _ranges(n, gaps), forced=route_overrides,
+        )
     periods.sort(key=lambda p: p["start_utc"])
 
     blocks: list[dict] = []
@@ -461,6 +488,7 @@ def build_parts(
                 "last_stop_id": last["stop"]["id"],
                 "fresh": first["stop"]["id"] == route["stops"][0]["id"],
                 "complete": last["stop"]["id"] == route["stops"][-1]["id"],
+                "forced": bool(period.get("forced")),
                 "_first": first,
                 "_last": last,
                 "_edge_start": edges[k][0],

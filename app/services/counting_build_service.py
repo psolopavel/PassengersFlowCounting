@@ -339,11 +339,16 @@ def _build_intercity_manual(
 
 
 def _build_intercity_hybrid(
-    car, day: date, gps_db: Session, routes_db: Session
+    car, day: date, gps_db: Session, routes_db: Session,
+    route_overrides: list | None = None,
 ) -> dict:
     """Межгород гибрид: отрезки по треку (без дорисовки), разрывы и съезды с
-    маршрута — окна ручной разметки (hybrid_counting_service)."""
+    маршрута — окна ручной разметки (hybrid_counting_service).
+
+    route_overrides — маршруты ходок, выбранные рахувальником; переживают пересбор.
+    """
     warnings: list[str] = []
+    overrides = hybrid_svc.sanitize_route_overrides(route_overrides)
     start_unix, end_unix = _window_unix(car, day)
     data_end = min(end_unix, int(datetime.now(timezone.utc).timestamp()))
 
@@ -358,7 +363,19 @@ def _build_intercity_hybrid(
     catalog = manual_svc.load_route_catalog(routes_db, car.imei)
     warnings.extend(manual_svc.catalog_warnings(catalog))
 
-    parts = hybrid_svc.build_parts(track, routes, catalog, start_unix, data_end)
+    parts = hybrid_svc.build_parts(track, routes, catalog, start_unix, data_end, overrides)
+    names = {r["id"]: r["name"] for r in catalog}
+    for o in overrides:
+        if not any(
+            b.get("forced") and b["route_id"] == o["route_id"]
+            and b["start_utc"] <= o["end_utc"] and b["end_utc"] >= o["start_utc"]
+            for b in parts["auto_blocks"]
+        ):
+            warnings.append(
+                f"Маршрут «{names.get(o['route_id'], o['route_id'])}», вибраний вручну на "
+                f"{hybrid_svc._hm(o['start_utc'])}–{hybrid_svc._hm(o['end_utc'])}, не ліг на трек"
+                " (не та сторона руху чи інша дорога). Поверніть маршрут або розмітьте ділянку вручну."
+            )
     times = track.get("time") or []
     distance_km = track_service.track_distance_km(track)
     data = {
@@ -377,6 +394,7 @@ def _build_intercity_hybrid(
         },
         "routes_catalog": catalog,
         **parts,
+        "route_overrides": overrides,
         "meta": {"rebuild_count": 0, "track_fp": track_fp},
         "warnings": warnings,
         "generated_at": int(datetime.now(timezone.utc).timestamp()),
@@ -460,10 +478,12 @@ def build_data(
     *,
     kind: str | None = None,
     mode: str | None = None,
+    route_overrides: list | None = None,
 ) -> dict:
     """Собирает data для сессии подсчёта в зависимости от типа маршрута машины.
 
     mode (межгород) — auto / manual_chronology / hybrid; None — по настройке машины.
+    route_overrides — маршруты ходок, выбранные рахувальником (только гибрид).
     """
     if kind == "final_stop":
         return _build_final_stop(car, day, gps_db, routes_db)
@@ -479,6 +499,6 @@ def build_data(
         if mode == manual_svc.MODE_MANUAL:
             return _build_intercity_manual(car, day, gps_db, routes_db)
         if mode == hybrid_svc.MODE_HYBRID:
-            return _build_intercity_hybrid(car, day, gps_db, routes_db)
+            return _build_intercity_hybrid(car, day, gps_db, routes_db, route_overrides)
         return _build_intercity(car, day, gps_db, routes_db)
     return _build_city(car, day, gps_db)

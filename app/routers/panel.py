@@ -282,6 +282,8 @@ def count_view(
             config["blockDismissals"] = data.get("block_dismissals") or []
             config["runEdits"] = data.get("run_edits") or []
             config["runEditTolSec"] = run_edit_svc.EDIT_TOL_SEC
+            config["routeOverrides"] = data.get("route_overrides") or []
+            config["routeOverrideUrl"] = f"/panel/count/{car.id}/route-override"
             config["dataEndUtc"] = data.get("data_end_utc")
             config["trackStartUtc"] = data.get("track_start_utc")
             config["trackEndUtc"] = data.get("track_end_utc")
@@ -713,6 +715,61 @@ async def count_dismiss_warning(
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
     css.dismiss_warning(db, session, str(body.get("text") or ""))
+    return JSONResponse({"ok": True})
+
+
+@router.post("/count/{car_id}/route-override")
+async def count_route_override(
+    car_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    gps_db: Session = Depends(get_gps_db),
+    routes_db: Session = Depends(get_routes_db),
+    user: User = Depends(require_panel_access),
+):
+    """Зміна маршруту ходки гібриду: {day, start_utc, end_utc, route_id|null, panelType?,
+    counter_id?, counts, chronology, dismissals, run_edits}.
+
+    Спершу зберігає поточну розмітку з браузера, потім пересобирає день.
+    """
+    body = await request.json()
+    ref_day = _parse_day(body.get("day", "")) or _today_local()
+    target_id = _target_counter_id(user, body.get("counter_id"))
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    if session is None:
+        return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if session.status != "in_progress" or not hybrid_svc.is_hybrid(css.load_data(session)):
+        return JSONResponse({"ok": False, "error": "not_editable"}, status_code=400)
+    car = db.get(Car, car_id)
+    try:
+        start_utc, end_utc = int(body.get("start_utc")), int(body.get("end_utc"))
+        route_id = None if body.get("route_id") is None else int(body.get("route_id"))
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+    if end_utc <= start_utc:
+        return JSONResponse({"ok": False, "error": "bad_request"}, status_code=400)
+
+    counts, chronology = body.get("counts"), body.get("chronology")
+    if hybrid_svc.counts_exceed_max(counts, chronology, car_svc.max_people_for_car(car)):
+        return JSONResponse({"ok": False, "error": "count_too_high"}, status_code=400)
+    css.save_hybrid(
+        db, session,
+        counts=counts,
+        chronology=chronology,
+        dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
+        run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
+        add_time_sec=int(body.get("add_time_sec") or 0),
+    )
+    try:
+        css.set_route_override(
+            db, gps_db, routes_db, session, car,
+            start_utc=start_utc, end_utc=end_utc, route_id=route_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
     return JSONResponse({"ok": True})
 
 

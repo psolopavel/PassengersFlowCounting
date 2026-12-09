@@ -3,7 +3,8 @@
 Чисті функції: DTO з report_data_service -> bytes. Без БД і мережі.
 
   * місто    — один аркуш «Звіт»;
-  * міжмісто — «Підсумок», «Ходки», «Поїздки» (з цінами тарифу), «Відрізки»;
+  * міжмісто — «Підсумок», «Ходки», «Поїздки» (з цінами тарифу), «Відрізки»,
+    «Виручка» (та сама таблиця, що на екрані деталізації дня);
   * загальний звіт за період — один аркуш «Виручка» (машини × дні).
 """
 
@@ -13,6 +14,8 @@ import re
 from io import BytesIO
 
 from openpyxl import Workbook
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
@@ -23,6 +26,7 @@ from app.services.report_data_service import (
     IntercityReport,
     OverviewReport,
     ReportHeader,
+    RevenueDetailRow,
     fmt_date,
     fmt_datetime,
     fmt_duration,
@@ -38,6 +42,21 @@ _NOTE_FONT = Font(italic=True, color="555555")
 _HEAD_FILL = PatternFill("solid", fgColor="E0F2F1")
 _TOTAL_FILL = PatternFill("solid", fgColor="F5F5F5")
 _RUN_FILL = PatternFill("solid", fgColor="FAFAFA")
+_REV_HEAD_FILL = PatternFill("solid", fgColor="EEF1F5")
+_REV_RUN_FILL = PatternFill("solid", fgColor="EEF1F5")
+_REV_TOTAL_FILL = PatternFill("solid", fgColor="F3FAF7")
+_REV_RUN_FONT = Font(bold=True, color="009688", size=12)
+_REV_MONEY_FONT = Font(bold=True, color="2E7D32", size=12)
+_RT_TEXT = InlineFont(color="FF333333", sz=11)
+_RT_MUTED = InlineFont(color="FF888888", sz=9)
+_RT_ARROW = InlineFont(color="FF999999", sz=11)
+_RT_DEST = InlineFont(color="FF2A7BE4", sz=11)
+_RT_COUNT = InlineFont(color="FF333333", sz=11, b=True)
+_RT_UP = InlineFont(color="FFE53935", sz=11, b=True)
+_RT_DOWN = InlineFont(color="FF1E88E5", sz=11, b=True)
+_RT_ROUTE = InlineFont(color="FF666666", sz=9)
+_RT_SUM = InlineFont(color="FF2E7D32", sz=13, b=True)
+_RT_WARN = InlineFont(color="FFC62828", sz=11)
 _THIN = Side(style="thin", color="BDBDBD")
 _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
 _WRAP = Alignment(wrap_text=True, vertical="top")
@@ -304,6 +323,153 @@ def _intercity_trips(ws: Worksheet, report: IntercityReport) -> None:
     ws.freeze_panes = "A2"
 
 
+def _rich(*parts: tuple[InlineFont, str]) -> CellRichText | str:
+    blocks = [TextBlock(font, text) for font, text in parts if text]
+    if not blocks:
+        return ""
+    return CellRichText(*blocks)
+
+
+def _period_rich(item: RevenueDetailRow) -> CellRichText | str:
+    return _rich(
+        (_RT_TEXT, f"{item.time_from} → {item.time_to}"),
+        (_RT_MUTED, f"  {item.duration}"),
+    )
+
+
+def _stops_rich(item: RevenueDetailRow) -> CellRichText | str:
+    return _rich(
+        (_RT_TEXT, item.stop_from),
+        (_RT_ARROW, " → "),
+        (_RT_DEST, item.stop_to),
+    )
+
+
+def _passengers_rich(item: RevenueDetailRow) -> CellRichText | str:
+    parts: list[tuple[InlineFont, str]] = [(_RT_COUNT, item.count_text)]
+    if item.delta:
+        sign = "+ " if item.delta > 0 else "- "
+        parts.append((_RT_UP if item.delta > 0 else _RT_DOWN, f"  {sign}{abs(item.delta)}"))
+    if item.chain:
+        parts.append((_RT_MUTED, f"\n{item.chain}"))
+    return _rich(*parts)
+
+
+def _calc_rich(item: RevenueDetailRow) -> CellRichText | str:
+    """Кожен наступний рядок починається з переносу всередині тексту.
+
+    Окремий фрагмент із самим «\\n» Excel вважає порожнім і вирізає при
+    відкритті — сусідні формули склеюються.
+    """
+    if not item.calcs:
+        return "—"
+    parts: list[tuple[InlineFont, str]] = []
+    for index, line in enumerate(item.calcs):
+        lead = f"\n{line.lead}" if index else line.lead
+        parts.append((_RT_TEXT, lead))
+        parts.append((_RT_ROUTE, line.route))
+        if line.amount is not None:
+            parts.append((_RT_TEXT, " = "))
+            parts.append((_RT_SUM, line.amount))
+        elif line.warn:
+            parts.append((_RT_TEXT, " — "))
+            parts.append((_RT_WARN, line.warn))
+    return _rich(*parts)
+
+
+def _revenue_row_height(item: RevenueDetailRow) -> float:
+    lines = max(1, len(item.calcs))
+    if item.chain:
+        lines += 1
+    return 16 * lines + 8
+
+
+def _intercity_revenue(ws: Worksheet, report: IntercityReport) -> None:
+    """Таблиця виручки день у день як на екрані: відрізки ходки і сума під нею."""
+    method = report.header.revenue_method
+    hint = (
+        "Розрахунок за LIFO: хто пізніше сів — той раніше вийшов"
+        if method == "lifo"
+        else "Розрахунок за FIFO: хто раніше сів — той раніше вийшов"
+    )
+    widths = (36, 36, 14, 22, 56)
+    for idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+
+    ws.cell(row=1, column=1, value="Розрахована виручка").font = _BOLD
+    money = ws.cell(row=1, column=2, value=report.revenue)
+    money.font = _BIG_BOLD
+    money.number_format = MONEY_FMT
+    note = ws.cell(row=2, column=1, value=hint)
+    note.font = _NOTE_FONT
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=5)
+
+    headers = (
+        "Період між зупинками", "Зупинки", "Дистанція, км",
+        "Пасажири у салоні", "Розрахунок",
+    )
+    head_row = 4
+    for idx, title in enumerate(headers, start=1):
+        cell = ws.cell(row=head_row, column=idx, value=title)
+        cell.font = _BOLD
+        cell.fill = _REV_HEAD_FILL
+        cell.border = _BORDER
+        cell.alignment = _CENTER
+    ws.freeze_panes = "A5"
+
+    row = head_row + 1
+    for run in report.detail_runs:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
+        title = ws.cell(row=row, column=1, value=run.title)
+        title.font = _REV_RUN_FONT
+        title.alignment = Alignment(vertical="center")
+        for col in range(1, 6):
+            cell = ws.cell(row=row, column=col)
+            cell.fill = _REV_RUN_FILL
+            cell.border = _BORDER
+        ws.row_dimensions[row].height = 22
+        row += 1
+
+        for item in run.rows:
+            values = [
+                _period_rich(item),
+                _stops_rich(item),
+                item.distance_km,
+                _passengers_rich(item),
+                _calc_rich(item),
+            ]
+            for col, value in enumerate(values, start=1):
+                cell = ws.cell(row=row, column=col, value=value if value is not None else "—")
+                cell.border = _BORDER
+                cell.alignment = Alignment(
+                    vertical="center",
+                    wrap_text=(col == 4 and bool(item.chain)) or (col == 5 and len(item.calcs) > 1),
+                )
+                if col == 3 and isinstance(value, (int, float)):
+                    cell.number_format = KM_FMT
+            ws.row_dimensions[row].height = _revenue_row_height(item)
+            row += 1
+
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=4)
+        label = ws.cell(row=row, column=1, value="Ітого:")
+        label.font = _BOLD
+        label.alignment = Alignment(vertical="center")
+        total_cell = ws.cell(
+            row=row, column=5,
+            value=run.total if run.total is not None else "—",
+        )
+        total_cell.font = _REV_MONEY_FONT
+        total_cell.alignment = Alignment(vertical="center")
+        if isinstance(run.total, (int, float)):
+            total_cell.number_format = MONEY_FMT
+        for col in range(1, 6):
+            cell = ws.cell(row=row, column=col)
+            cell.fill = _REV_TOTAL_FILL
+            cell.border = _BORDER
+        ws.row_dimensions[row].height = 22
+        row += 1
+
+
 def _intercity_segments(ws: Worksheet, report: IntercityReport) -> None:
     columns = [
         ("№ ходки", 8, INT_FMT),
@@ -337,6 +503,7 @@ def build_intercity_xlsx(report: IntercityReport) -> bytes:
     _intercity_runs(wb.create_sheet("Ходки"), report)
     _intercity_trips(wb.create_sheet("Поїздки"), report)
     _intercity_segments(wb.create_sheet("Відрізки"), report)
+    _intercity_revenue(wb.create_sheet("Виручка"), report)
     return _to_bytes(wb)
 
 

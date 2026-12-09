@@ -257,6 +257,7 @@ def count_view(
                 total=total, counter_id=target_id,
                 panel_mode_label=panel_mode_label,
                 read_only=read_only,
+                routes_viewer_href=routes_viewer_href,
                 config_json=json.dumps(config, ensure_ascii=False),
                 active_page="count",
             )

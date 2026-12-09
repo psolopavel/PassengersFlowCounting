@@ -164,6 +164,38 @@ class TariffRow:
 
 
 @dataclass
+class RevenueCalcLine:
+    """Один рядок колонки «Розрахунок»: хто скільки проїхав і за яку суму."""
+    lead: str
+    route: str
+    amount: str | None
+    warn: str | None
+
+
+@dataclass
+class RevenueDetailRow:
+    """Один рядок таблиці виручки — частини окремо, щоб xlsx міг їх розфарбувати."""
+    time_from: str
+    time_to: str
+    duration: str
+    stop_from: str
+    stop_to: str
+    distance_km: float | None
+    count_text: str
+    delta: int
+    chain: str | None
+    calcs: list[RevenueCalcLine] = field(default_factory=list)
+
+
+@dataclass
+class RevenueSheetRun:
+    """Ходка в таблиці виручки: рядки відрізків і сума за ходку."""
+    title: str
+    rows: list[RevenueDetailRow] = field(default_factory=list)
+    total: float | None = None  # None — були виходи без ціни тарифу, грошей немає
+
+
+@dataclass
 class IntercityReport:
     header: ReportHeader
     passengers: float
@@ -175,6 +207,7 @@ class IntercityReport:
     trips: list[TripRow] = field(default_factory=list)
     segments: list[SegmentRow] = field(default_factory=list)
     tariffs: list[TariffRow] = field(default_factory=list)
+    detail_runs: list[RevenueSheetRun] = field(default_factory=list)
 
     @property
     def run_count(self) -> int:
@@ -384,6 +417,324 @@ def _segment_stop_name(stop: dict | None) -> str:
     return f"≈ {name}" if stop.get("estimated") else name
 
 
+def _catalog_stops(catalog: list[dict], route_id) -> list[dict]:
+    """Зупинки маршруту в порядку проходження — як Revenue4._catalogStops."""
+    rid = _int(route_id)
+    route = next((r for r in catalog or [] if _int(r.get("id")) == rid), None)
+    stops = list((route or {}).get("stops") or [])
+    if any(s.get("km") is None for s in stops):
+        return [
+            {"id": _int(s.get("id")), "name": s.get("name") or "—", "km": None, "pos": i}
+            for i, s in enumerate(stops)
+        ]
+    out = []
+    for s in stops:
+        km = float(s["km"])
+        out.append({
+            "id": _int(s.get("id")), "name": s.get("name") or "—",
+            "km": km, "pos": km, "order": s.get("order") or 0,
+        })
+    out.sort(key=lambda s: (s["pos"], s.get("order", 0), s["id"] or 0))
+    return out
+
+
+def _display_count(seg: dict) -> int:
+    value = _int(seg.get("count"))
+    return 0 if value is None else value
+
+
+def _stop_side_id(stop: dict | None) -> int | None:
+    return _int((stop or {}).get("id"))
+
+
+def _names_from_segments(segments: list[dict]) -> dict[int, str]:
+    names: dict[int, str] = {}
+    for seg in segments:
+        for side in ("from_stop", "to_stop"):
+            stop = seg.get(side) or {}
+            sid = _stop_side_id(stop)
+            if sid is not None:
+                names[sid] = stop.get("name") or str(sid)
+    return names
+
+
+def _exit_record(pax: int, from_id: int, to_id: int, names: dict[int, str], pairs) -> dict:
+    price = None
+    if pairs:
+        raw, _key = rev.pair_price(pairs, from_id, to_id)
+        price = _float(raw)
+    return {
+        "pax": pax,
+        "from_id": from_id,
+        "to_id": to_id,
+        "from_name": names.get(from_id) or str(from_id),
+        "to_name": names.get(to_id) or str(to_id),
+        "price": price,
+        "subtotal": round(pax * price, 2) if price is not None else None,
+    }
+
+
+def _exits_by_index(segments: list[dict], pairs, names: dict[int, str], method: str) -> list[list[dict]]:
+    """Виходи пасажирів на кожному відрізку ходки — як Revenue4._computeRunExits."""
+    exits: list[list[dict]] = [[] for _ in segments]
+    prev = 0
+    queue: list[list[int]] = []
+    for i, seg in enumerate(segments):
+        count = _display_count(seg)
+        delta = count - prev
+        if delta > 0:
+            from_id = _stop_side_id(seg.get("from_stop"))
+            if from_id is not None:
+                queue.append([from_id, delta])
+        elif delta < 0:
+            need = -delta
+            drop_id = _stop_side_id(seg.get("from_stop"))
+            for idx in rev._exit_order(queue, drop_id, method):
+                if need <= 0:
+                    break
+                board_id, cnt = queue[idx]
+                take = min(cnt, need)
+                if drop_id is not None and board_id != drop_id:
+                    exits[i].append(_exit_record(take, board_id, drop_id, names, pairs))
+                queue[idx][1] = cnt - take
+                need -= take
+            queue = [entry for entry in queue if entry[1] > 0]
+        prev = count
+    if segments:
+        last = len(segments) - 1
+        last_to = _stop_side_id(segments[last].get("to_stop"))
+        for board_id, cnt in queue:
+            if last_to is not None and board_id != last_to:
+                exits[last].append(_exit_record(cnt, board_id, last_to, names, pairs))
+    return exits
+
+
+def _group_exits(exits: list[dict]) -> list[dict]:
+    """Однакові пари зупинок і ціна — одним рядком розрахунку."""
+    grouped: dict[tuple, dict] = {}
+    order: list[dict] = []
+    for ex in exits:
+        key = (ex["from_id"], ex["to_id"], ex["price"])
+        item = grouped.get(key)
+        if item is None:
+            item = {**ex, "pax": 0, "subtotal": 0.0 if ex["price"] is not None else None}
+            grouped[key] = item
+            order.append(item)
+        item["pax"] += ex["pax"]
+        if item["subtotal"] is not None:
+            item["subtotal"] = round(item["subtotal"] + (ex["subtotal"] or 0), 2)
+    return order
+
+
+def _clock(ts, approx: bool) -> str:
+    moment = local_dt(ts)
+    if moment is None:
+        return "—"
+    text = moment.strftime("%H:%M")
+    return f"≈ {text}" if approx else text
+
+
+def _period_parts(dep, dep_approx: bool, arr, arr_approx: bool) -> tuple[str, str, str]:
+    try:
+        seconds = max(0, int(arr) - int(dep))
+    except (TypeError, ValueError):
+        seconds = 0
+    return _clock(dep, dep_approx), _clock(arr, arr_approx), fmt_duration(seconds)
+
+
+def _calc_lines(exits: list[dict]) -> list[RevenueCalcLine]:
+    lines = []
+    for ex in _group_exits(exits):
+        route = f"({ex['from_name']} → {ex['to_name']})"
+        if ex["price"] is None:
+            lines.append(RevenueCalcLine(
+                lead=f"{fmt_num(ex['pax'], 0)} пас. ",
+                route=route,
+                amount=None,
+                warn="тариф не знайдено",
+            ))
+        else:
+            lines.append(RevenueCalcLine(
+                lead=f"{fmt_num(ex['pax'], 0)} × {fmt_num(ex['price'])} ₴ ",
+                route=route,
+                amount=fmt_money(ex["subtotal"]),
+                warn=None,
+            ))
+    return lines
+
+
+def _detail_row(
+    dep, dep_approx: bool, arr, arr_approx: bool,
+    stop_from: str, stop_to: str, distance_km: float | None,
+    count: int, delta: int, chain: list[int] | None, exits: list[dict],
+) -> RevenueDetailRow:
+    time_from, time_to, duration = _period_parts(dep, dep_approx, arr, arr_approx)
+    return RevenueDetailRow(
+        time_from=time_from,
+        time_to=time_to,
+        duration=duration,
+        stop_from=stop_from,
+        stop_to=stop_to,
+        distance_km=distance_km,
+        count_text=fmt_num(count, 0),
+        delta=delta,
+        chain=" → ".join(fmt_num(c, 0) for c in chain) if chain else None,
+        calcs=_calc_lines(exits),
+    )
+
+
+def _money_total(exits_lists: list[list[dict]]) -> float | None:
+    """Сума грошей ходки. None — виходи були, але ціни тарифу для них немає."""
+    total = 0.0
+    priced = False
+    unpriced = False
+    for exits in exits_lists:
+        for ex in exits:
+            if ex["subtotal"] is None:
+                unpriced = True
+            else:
+                total += ex["subtotal"]
+                priced = True
+    if priced:
+        return round(total, 2)
+    return None if unpriced else 0.0
+
+
+def _segment_detail_rows(segments: list[dict], exits: list[list[dict]]) -> tuple[list[RevenueDetailRow], float | None]:
+    rows: list[RevenueDetailRow] = []
+    prev = 0
+    for seg, seg_exits in zip(segments, exits):
+        count = _display_count(seg)
+        departure = (seg.get("from_stop") or {}).get("departure_utc")
+        arrival = (seg.get("to_stop") or {}).get("arrival_utc")
+        rows.append(_detail_row(
+            departure, False, arrival, False,
+            (seg.get("from_stop") or {}).get("name") or "—",
+            (seg.get("to_stop") or {}).get("name") or "—",
+            _float(seg.get("distance_km")),
+            count, count - prev, None, seg_exits,
+        ))
+        prev = count
+    return rows, _money_total(exits)
+
+
+def _manual_detail_rows(
+    segments: list[dict], exits: list[list[dict]], catalog: list[dict],
+) -> tuple[list[RevenueDetailRow], float | None]:
+    """Рядки ручної / гібридної ходки — як Revenue4._manualRunRows."""
+    visits: list[dict] = []
+
+    def add_mark(stop, utc, count, seg_exits, raw_km):
+        sid = _stop_side_id(stop)
+        visit = visits[-1] if visits else None
+        if visit is None or visit["id"] != sid:
+            visit = {
+                "id": sid, "name": (stop or {}).get("name") or "—",
+                "arr": utc, "dep": utc, "counts": [], "exits": [], "raw_km": 0.0, "approx": False,
+            }
+            visits.append(visit)
+        visit["dep"] = utc
+        if count is not None:
+            visit["counts"].append(count)
+        visit["exits"].extend(seg_exits or [])
+        visit["raw_km"] += raw_km or 0.0
+
+    for seg, seg_exits in zip(segments, exits):
+        add_mark(
+            seg.get("from_stop"),
+            (seg.get("from_stop") or {}).get("departure_utc"),
+            _display_count(seg),
+            seg_exits,
+            _float(seg.get("distance_km")) or 0.0,
+        )
+    last = segments[-1]
+    add_mark(last.get("to_stop"), (last.get("to_stop") or {}).get("arrival_utc"), None, [], 0.0)
+    if len(visits) < 2:
+        return _segment_detail_rows(segments, exits)
+
+    catalog_stops = _catalog_stops(catalog, segments[0].get("route_id"))
+    index_by_id = {s["id"]: i for i, s in enumerate(catalog_stops) if s["id"] is not None}
+    full = [visits[0]]
+    for prev_visit, visit in zip(visits, visits[1:]):
+        ia, ib = index_by_id.get(prev_visit["id"]), index_by_id.get(visit["id"])
+        if ia is not None and ib is not None and ib - ia > 1:
+            pos_a, pos_b = catalog_stops[ia]["pos"], catalog_stops[ib]["pos"]
+            for j in range(ia + 1, ib):
+                stop = catalog_stops[j]
+                if pos_b > pos_a:
+                    frac = (stop["pos"] - pos_a) / (pos_b - pos_a)
+                else:
+                    frac = (j - ia) / (ib - ia)
+                when = None
+                start, end = prev_visit.get("dep"), visit.get("arr")
+                if start is not None and end is not None:
+                    when = int(round(start + frac * (end - start)))
+                full.append({
+                    "id": stop["id"], "name": stop["name"], "arr": when,
+                    "counts": [], "exits": [], "raw_km": 0.0, "approx": True,
+                })
+        full.append(visit)
+
+    def km_of(visit) -> float | None:
+        idx = index_by_id.get(visit["id"])
+        if idx is None:
+            return None
+        return catalog_stops[idx]["km"]
+
+    rows: list[RevenueDetailRow] = []
+    used: list[list[dict]] = []
+    count = 0
+    for origin, dest in zip(full, full[1:]):
+        prev_count = count
+        if origin["counts"]:
+            count = origin["counts"][-1]
+        km_a, km_b = km_of(origin), km_of(dest)
+        if km_a is not None and km_b is not None:
+            distance = round(max(0.0, km_b - km_a), 2)
+        else:
+            distance = round(origin["raw_km"], 2)
+        chain = origin["counts"] if len(origin["counts"]) > 1 else None
+        rows.append(_detail_row(
+            origin["arr"], origin["approx"], dest["arr"], dest["approx"],
+            origin["name"], dest["name"], distance,
+            count, count - prev_count, chain, origin["exits"],
+        ))
+        used.append(origin["exits"])
+    tail = full[-1]["exits"]
+    if tail and rows:
+        last = rows[-1]
+        rows[-1] = RevenueDetailRow(
+            time_from=last.time_from,
+            time_to=last.time_to,
+            duration=last.duration,
+            stop_from=last.stop_from,
+            stop_to=last.stop_to,
+            distance_km=last.distance_km,
+            count_text=last.count_text,
+            delta=last.delta,
+            chain=last.chain,
+            calcs=_calc_lines(used[-1] + tail),
+        )
+        used[-1] = used[-1] + tail
+    return rows, _money_total(used)
+
+
+def _revenue_sheet_run(
+    segments: list[dict], route_name: str, occurrence, pairs, catalog, manual: bool, method: str,
+) -> RevenueSheetRun:
+    names = _names_from_segments(segments)
+    for stop in _catalog_stops(catalog, segments[0].get("route_id") if segments else None):
+        if stop["id"] is not None and stop["id"] not in names:
+            names[stop["id"]] = stop["name"]
+    exits = _exits_by_index(segments, pairs, names, method)
+    if manual:
+        rows, total = _manual_detail_rows(segments, exits, catalog)
+    else:
+        rows, total = _segment_detail_rows(segments, exits)
+    title = route_name if occurrence is None else f"{route_name}  #{occurrence}"
+    return RevenueSheetRun(title=title, rows=rows, total=total)
+
+
 def build_intercity_report(
     header: ReportHeader,
     data: dict,
@@ -419,6 +770,8 @@ def build_intercity_report(
         unpriced_pax=0,
     )
     seen_routes: set = set()
+    manual = data.get("mode") in ("manual_chronology", "hybrid")
+    catalog = data.get("routes_catalog") or []
 
     for number, run in enumerate(rev.intercity_runs(data, header.revenue_method), start=1):
         segs = run["segments"]
@@ -489,6 +842,9 @@ def build_intercity_report(
             boardings=int(run["boardings"]),
             revenue=round(run_revenue, 2) if pairs else None,
             tariff_name=run_tariff.name if run_tariff else None,
+        ))
+        report.detail_runs.append(_revenue_sheet_run(
+            segs, route_name, occurrence, pairs, catalog, manual, header.revenue_method,
         ))
         report.passengers += run["boardings"]
         report.work_sec += duration

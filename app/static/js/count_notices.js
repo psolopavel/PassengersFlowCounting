@@ -1,7 +1,5 @@
 /** Закриття системних повідомлень на сторінці підрахунку. Текст зникає і з сесії. */
 (function () {
-    const box = document.getElementById("ccNotices");
-    if (!box) return;
     const cfgEl = document.getElementById("ccConfig");
     let cfg = {};
     try {
@@ -9,9 +7,11 @@
     } catch (e) {
         cfg = {};
     }
-    box.addEventListener("click", (e) => {
-        const btn = e.target.closest(".cc-notice-close");
+    // Слухаємо документ: гібрид перемальовує блок повідомлень без перезавантаження.
+    document.addEventListener("click", (e) => {
+        const btn = e.target.closest("#ccNotices .cc-notice-close");
         if (!btn) return;
+        const box = document.getElementById("ccNotices");
         const item = btn.closest(".cc-notice-item");
         const text = (item && item.dataset.warning) || "";
         if (item) item.remove();

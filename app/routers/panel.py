@@ -158,6 +158,23 @@ def _count_qs(
     return qs
 
 
+def _hybrid_state(data: dict) -> dict:
+    """Дані дня гібриду, які сторінка підрахунку може замінити без перезавантаження."""
+    return {
+        "routesCatalog": data.get("routes_catalog") or [],
+        "autoBlocks": data.get("auto_blocks") or [],
+        "autoSegments": data.get("auto_segments") or [],
+        "windows": data.get("windows") or [],
+        "chronology": data.get("chronology") or [],
+        "blockDismissals": data.get("block_dismissals") or [],
+        "runEdits": data.get("run_edits") or [],
+        "routeOverrides": data.get("route_overrides") or [],
+        "dataEndUtc": data.get("data_end_utc"),
+        "trackStartUtc": data.get("track_start_utc"),
+        "trackEndUtc": data.get("track_end_utc"),
+    }
+
+
 @router.get("/count/{car_id}")
 def count_view(
     car_id: int,
@@ -274,19 +291,9 @@ def count_view(
             config["mode"] = hybrid_svc.MODE_HYBRID
             config["maxPeopleCountInCar"] = car_svc.max_people_for_car(car)
             config["saveUrl"] = f"/panel/count/{car.id}/intercity-save"
-            config["routesCatalog"] = data.get("routes_catalog") or []
-            config["autoBlocks"] = data.get("auto_blocks") or []
-            config["autoSegments"] = data.get("auto_segments") or []
-            config["windows"] = data.get("windows") or []
-            config["chronology"] = data.get("chronology") or []
-            config["blockDismissals"] = data.get("block_dismissals") or []
-            config["runEdits"] = data.get("run_edits") or []
+            config.update(_hybrid_state(data))
             config["runEditTolSec"] = run_edit_svc.EDIT_TOL_SEC
-            config["routeOverrides"] = data.get("route_overrides") or []
             config["routeOverrideUrl"] = f"/panel/count/{car.id}/route-override"
-            config["dataEndUtc"] = data.get("data_end_utc")
-            config["trackStartUtc"] = data.get("track_start_utc")
-            config["trackEndUtc"] = data.get("track_end_utc")
             return render(
                 request, "panel/count_intercity_hybrid.html",
                 current_user=user, car=car, ref_day=ref_day, session=session,
@@ -731,6 +738,7 @@ async def count_route_override(
     counter_id?, counts, chronology, dismissals, run_edits}.
 
     Спершу зберігає поточну розмітку з браузера, потім пересобирає день.
+    -> {ok, state, warnings}: нові дані дня для сторінки (без перезавантаження).
     """
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
@@ -763,14 +771,19 @@ async def count_route_override(
         add_time_sec=int(body.get("add_time_sec") or 0),
     )
     try:
-        css.set_route_override(
+        session = css.set_route_override(
             db, gps_db, routes_db, session, car,
             start_utc=start_utc, end_utc=end_utc, route_id=route_id,
         )
     except Exception as exc:  # noqa: BLE001
         db.rollback()
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-    return JSONResponse({"ok": True})
+    data = css.load_data(session) or {}
+    return JSONResponse({
+        "ok": True,
+        "state": _hybrid_state(data),
+        "warnings": data.get("warnings") or [],
+    })
 
 
 @router.post("/count/{car_id}/delete")

@@ -18,8 +18,11 @@
 Краї вікна — якорі з треку: остання зупинка перед вікном (left) і перша після
 нього (right) з часом, а також крайні точки треку на лінії (edge_utc, edge_km).
   * Перша ходка вікна продовжує проїзд перед ним (from_left), якщо той
-    закінчився не на кінцевій: маршрут і початкова зупинка — з якоря, перша
-    відмітка — сам якір (anchor), кількість після нього вводить рахувальник.
+    закінчився не на кінцевій: маршрут і початкова зупинка спочатку з якоря,
+    перша відмітка — сам якір (anchor), кількість після нього вводить
+    рахувальник. Він може замінити маршрут (route_chosen): якір за часом
+    лишається, початкова зупинка — вже його, кілометраж краю треку в розклад
+    не входить.
     Рахувальник може позначити ended_on_track: рейс закінчився на треку і в
     розрив не продовжувався. Така ходка лишається лише позначкою, щоб її не
     створили знову; у список відрізків і у звіт вона не потрапляє. Якщо цей
@@ -46,8 +49,10 @@
                       left / right: {block_uid, route_id, stop_id, utc, km,
                       edge_utc, edge_km, open};
     chronology      — ходки вікон: [{uid, window_uid, from_left, ended_on_track,
-                        route_id, route_name, closed, start_stop_id, end_stop_id,
-                        marks: [{uid, utc, count_after, anchor?}]}];
+                        route_chosen, route_id, route_name, closed, start_stop_id,
+                        end_stop_id, marks: [{uid, utc, count_after, anchor?}]}];
+                        route_chosen — рахувальник замінив маршрут продовження
+                        з треку; без прапорця маршрут і початкова зупинка з якоря;
     run_edits       — об'єднання / розрізи ходок рахувальником
                       (run_edit_service), застосовуються при зведенні;
     route_overrides — маршрути ходок, вибрані рахувальником:
@@ -586,6 +591,7 @@ def sanitize_chronology(raw, windows: list[dict], catalog: list[dict]) -> list[d
 
     ended_on_track на цій ходці означає, що рейс закінчився на треку: якір
     лишається, щоб продовження не створилось знову, зупинки розриву зникають.
+    route_chosen зберігає маршрут, який рахувальник поставив замість якоря.
     """
     windows_by_uid = {w["uid"]: w for w in windows}
     routes = {r["id"]: r for r in catalog}
@@ -625,10 +631,30 @@ def sanitize_chronology(raw, windows: list[dict], catalog: list[dict]) -> list[d
                 trip["end_stop_id"] = None
             else:
                 trip["marks"] = [anchor_mark] + [m for m in rest if m["utc"] > left["utc"]]
-            trip["route_id"] = left["route_id"]
-            trip["start_stop_id"] = left["stop_id"]
+            chosen = routes.get(trip["route_id"])
+            chosen_stops = manual_svc.route_stop_positions(chosen) if chosen else []
+            # Без route_chosen маршрут якоря лишається джерелом істини: інакше
+            # зміна треку перед вікном не підхопилась би цією ходкою.
+            keep_route = (
+                bool(t.get("route_chosen"))
+                and chosen is not None
+                and trip["route_id"] != left["route_id"]
+                and bool(chosen_stops)
+            )
+            if keep_route:
+                trip["route_chosen"] = True
+                stop_ids = {s["id"] for s in chosen_stops}
+                if trip.get("start_stop_id") not in stop_ids:
+                    trip["start_stop_id"] = chosen_stops[0]["id"]
+                if trip.get("closed") and trip.get("end_stop_id") not in stop_ids:
+                    trip["end_stop_id"] = chosen_stops[-1]["id"]
+            else:
+                trip.pop("route_chosen", None)
+                trip["route_id"] = left["route_id"]
+                trip["start_stop_id"] = left["stop_id"]
         else:
             trip["marks"] = rest
+            trip.pop("route_chosen", None)
         if not trip["marks"]:
             continue
         trip["window_uid"] = window["uid"]
@@ -646,6 +672,7 @@ def sanitize_chronology(raw, windows: list[dict], catalog: list[dict]) -> list[d
         lefts = [t for t in own if t["from_left"]]
         for extra in lefts[1:]:
             extra["from_left"] = False
+            extra.pop("route_chosen", None)
             extra["marks"] = [m for m in extra["marks"] if not m.get("anchor")]
         own = [t for t in own if t["marks"]]
         if _wants_left_trip(window) and not lefts:
@@ -721,7 +748,8 @@ def resolve_trip(trip: dict, window: dict, route: dict | None, is_last: bool) ->
     knots = [(t0, pos_a)]
     if manual_svc._distance_scale(route):
         left, right = window.get("left"), window.get("right")
-        if trip.get("from_left") and left and left.get("edge_utc") and t0 < left["edge_utc"] < t1:
+        if (trip.get("from_left") and not trip.get("route_chosen") and left and left.get("edge_utc")
+                and t0 < left["edge_utc"] < t1):
             knots.append((left["edge_utc"], float(left["edge_km"])))
         if continues and right.get("edge_utc") and knots[-1][0] < right["edge_utc"] < t1:
             knots.append((right["edge_utc"], float(right["edge_km"])))

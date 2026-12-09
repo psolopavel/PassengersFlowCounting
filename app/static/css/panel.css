@@ -1534,6 +1534,11 @@ button.session-comment-trigger.has-comment::after {
     flex: 1;
 }
 
+.cc-sidebar-body.is-busy {
+    opacity: 0.55;
+    cursor: progress;
+}
+
 .cc-sidebar-empty {
     color: var(--text-dim);
     font-size: 0.9rem;
@@ -1556,7 +1561,7 @@ button.session-comment-trigger.has-comment::after {
 
 .cc-trip-head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     gap: 6px;
     padding: 4px 6px 6px;
@@ -1578,6 +1583,80 @@ button.session-comment-trigger.has-comment::after {
 .cc-trip-meta {
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
+}
+
+.cc-trip-tail {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin-left: auto;
+}
+
+select.cc-trip-route {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-weight: 700;
+    font-size: 0.82rem;
+    line-height: 1.3;
+    padding: 1px 2px;
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+select.cc-trip-route:hover,
+select.cc-trip-route:focus {
+    border-color: var(--border);
+    background: var(--panel-2);
+    outline: none;
+}
+
+.ch-merge-btn {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.68rem;
+    line-height: 1.4;
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.ch-merge-btn:hover {
+    border-color: var(--warning);
+    color: var(--text);
+}
+
+.ch-join-seam {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 4px 6px;
+}
+
+.ch-join-seam::before {
+    content: "";
+    flex: 1;
+    border-top: 1px dashed var(--border);
+}
+
+/* Розріз ходки: той самий вигляд, що й окремий рейс, але тепліший колір заголовка. */
+.ch-split-run .cc-trip-head {
+    background: color-mix(in srgb, var(--warning) 16%, transparent);
+    border-radius: 8px;
+}
+
+.ch-split-run .cc-trip-name,
+.ch-split-run select.cc-trip-route {
+    color: var(--warning);
 }
 
 .cc-seg {

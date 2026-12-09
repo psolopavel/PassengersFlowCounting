@@ -3,11 +3,15 @@
  * вводить лише кількість людей), а ділянки без треку чи поза маршрутом (windows)
  * розмічаються ходками, як у ручній хронології.
  *
- * Ходки ділянок — trips: [{uid, window_uid, from_left, ended_on_track, route_id, route_name,
- * closed, start_stop_id, end_stop_id, marks: [{uid, utc, count_after, anchor?}]}].
+ * Ходки ділянок — trips: [{uid, window_uid, from_left, ended_on_track, route_chosen,
+ * route_id, route_name, closed, start_stop_id, end_stop_id,
+ * marks: [{uid, utc, count_after, anchor?}]}].
  * Ходка from_left — продовження проїзду з треку перед ділянкою: її перша відмітка —
- * якір (кінець треку), маршрут і початкова зупинка незмінні. ended_on_track — рейс
- * закінчився на треку: продовження прибране зі списку і зі звіту. Незавершена остання
+ * якір (кінець треку). Маршрут і початкова зупинка спочатку з якоря; рахувальник
+ * може замінити маршрут (route_chosen) — відмітки і кількість лишаються, початкову
+ * зупинку тоді теж можна змінити. Кілометраж краю треку в розклад зупинок не
+ * підставляється: він від іншого маршруту. ended_on_track — рейс закінчився на
+ * треку: продовження прибране зі списку і зі звіту. Незавершена остання
  * ходка ділянки переходить у трек після неї (continuesIntoRight), її останній
  * відрізок закінчується на першій зупинці після ділянки.
  *
@@ -21,10 +25,9 @@ const $ = (id) => document.getElementById(id);
 
 const readOnly = !!cfg.readOnly;
 const maxPeople = Number(cfg.maxPeopleCountInCar) || 100;
-const catalog = cfg.routesCatalog || [];
-const routeById = new Map(catalog.map((r) => [r.id, r]));
+const routeById = new Map();
 // Відв'язані від машини маршрути лишаються в каталозі лише заради наявних ходок.
-const routes = catalog.filter((r) => !r.unbound);
+let routes = [];
 const isUnbound = (routeId) => !!(routeById.get(routeId) || {}).unbound;
 const TICK_MS = 300;
 
@@ -36,37 +39,24 @@ const REASONS = {
     no_route: "трек не ліг на маршрути",
 };
 
-const blocks = (cfg.autoBlocks || []).slice().sort((a, b) => a.start_utc - b.start_utc);
-const windows = (cfg.windows || []).slice().sort((a, b) => a.start_utc - b.start_utc);
-const windowById = new Map(windows.map((w) => [w.uid, w]));
+// Дані дня (loadState): з конфігу сторінки, після зміни маршруту — з відповіді сервера.
+let blocks = [];
+let windows = [];
+let windowById = new Map();
 // Порожні проїзди, які рахувальник прибрав: вони більше не розрізають день.
-let dismissals = (cfg.blockDismissals || []).map((d) => ({ ...d }));
+let dismissals = [];
 // Об'єднання / розрізи ходок рахувальником: [{action: "join"|"split", route_id, utc}].
-let runEdits = (cfg.runEdits || []).map((e) => ({ ...e }));
+let runEdits = [];
 const EDIT_TOL_SEC = Number(cfg.runEditTolSec) || 300;
-const autoSegs = (cfg.autoSegments || []).map((s) => ({ ...s }))
-    .sort((a, b) => a.period_start_utc - b.period_start_utc);
-const autoByKey = new Map(autoSegs.map((s) => [s.seg_key, s]));
-
-let trips = (cfg.chronology || []).filter((t) => windowById.has(t.window_uid)).map((t) => ({
-    uid: t.uid || newUid(),
-    window_uid: t.window_uid,
-    from_left: !!t.from_left,
-    ended_on_track: !!(t.from_left && t.ended_on_track),
-    route_id: t.route_id,
-    route_name: t.route_name || "",
-    closed: !!t.closed,
-    start_stop_id: t.start_stop_id ?? null,
-    end_stop_id: t.closed ? (t.end_stop_id ?? null) : null,
-    marks: (t.marks || []).map((m) => ({
-        uid: m.uid || newUid(),
-        utc: m.utc,
-        count_after: m.count_after ?? null,
-        ...(m.anchor ? { anchor: true } : {}),
-    })),
-}));
+let autoSegs = [];
+let autoByKey = new Map();
+let trips = [];
+// Запит на зміну маршруту: правки до відповіді сервера загубилися б.
+let routeBusy = false;
 // Вибір: {kind: "auto", key} | {kind: "mark", tripUid, markUid} | {kind: "window", uid}.
 let sel = null;
+// Прокрутити список до вибраного лише коли вибір змінився, а не після кожної перемальовки.
+let revealActive = false;
 // Відкрита форма додавання відмітки: { key } — ключ контексту, щоб перебудовувати форму лише при його зміні.
 let composer = null;
 let externalDigitEntry = false;
@@ -206,7 +196,8 @@ function resolveTrip(trip) {
     let knots = [[t0, posA]];
     if (hasKm(trip.route_id)) {
         const { left, right } = w;
-        if (trip.from_left && left && left.edge_utc && t0 < left.edge_utc && left.edge_utc < t1) {
+        if (trip.from_left && !trip.route_chosen && left && left.edge_utc
+            && t0 < left.edge_utc && left.edge_utc < t1) {
             knots.push([left.edge_utc, Number(left.edge_km)]);
         }
         if (continues && right.edge_utc && knots[knots.length - 1][0] < right.edge_utc && right.edge_utc < t1) {
@@ -284,6 +275,60 @@ function visibleAutoSegs() {
     const hidden = new Set(blocks.filter((b) => b.dismissed).map((b) => b.uid));
     return autoSegs.filter((s) => !hidden.has(s.block_uid)
         && !(s.assumed_start && cont.has(s.block_uid)));
+}
+
+function loadTrips(chronology) {
+    return (chronology || []).filter((t) => windowById.has(t.window_uid)).map((t) => ({
+        uid: t.uid || newUid(),
+        window_uid: t.window_uid,
+        from_left: !!t.from_left,
+        ended_on_track: !!(t.from_left && t.ended_on_track),
+        route_chosen: !!(t.from_left && t.route_chosen),
+        route_id: t.route_id,
+        route_name: t.route_name || "",
+        closed: !!t.closed,
+        start_stop_id: t.start_stop_id ?? null,
+        end_stop_id: t.closed ? (t.end_stop_id ?? null) : null,
+        marks: (t.marks || []).map((m) => ({
+            uid: m.uid || newUid(),
+            utc: m.utc,
+            count_after: m.count_after ?? null,
+            ...(m.anchor ? { anchor: true } : {}),
+        })),
+    }));
+}
+
+/** Дані дня в тій формі, що й у конфігу сторінки (panel._hybrid_state). */
+function loadState(state) {
+    const catalog = state.routesCatalog || [];
+    routeById.clear();
+    for (const r of catalog) routeById.set(r.id, r);
+    routes = catalog.filter((r) => !r.unbound);
+    positionsCache.clear();
+
+    blocks = (state.autoBlocks || []).slice().sort((a, b) => a.start_utc - b.start_utc);
+    windows = (state.windows || []).slice().sort((a, b) => a.start_utc - b.start_utc);
+    windowById = new Map(windows.map((w) => [w.uid, w]));
+    dismissals = (state.blockDismissals || []).map((d) => ({ ...d }));
+    runEdits = (state.runEdits || []).map((e) => ({ ...e }));
+    autoSegs = (state.autoSegments || []).map((s) => ({ ...s }))
+        .sort((a, b) => a.period_start_utc - b.period_start_utc);
+    autoByKey = new Map(autoSegs.map((s) => [s.seg_key, s]));
+    trips = loadTrips(state.chronology);
+    cfg.routeOverrides = state.routeOverrides || [];
+    cfg.dataEndUtc = state.dataEndUtc;
+    cfg.trackStartUtc = state.trackStartUtc;
+    cfg.trackEndUtc = state.trackEndUtc;
+
+    for (const snap of dismissals) {
+        const block = blocks.find((b) => b.uid === snap.block_uid);
+        if (block) block.dismissed = true;
+    }
+    for (const trip of trips.filter(endedOnTrack)) {
+        const block = emptyLeftBlock(trip);
+        if (block && !block.dismissed) collapseEmptyEnded(trip, block);
+    }
+    sortTrips();
 }
 
 function sortTrips() {
@@ -449,6 +494,7 @@ function showWholeDay() {
 function select(next, { seekUtc = null } = {}) {
     syncCountInput();
     sel = next;
+    revealActive = true;
     externalDigitEntry = false;
     const s = selectedMark();
     if (s && !selectedSegment()) {
@@ -625,9 +671,9 @@ function endTripOnTrack(trip) {
         : "";
     const question = block
         ? `Рейс «${name}» не продовжувався, а проїзд без відрізків прибрати? `
-            + `Попередню ручну ділянку можна буде розмічати до наступного треку.${extra}`
+        + `Попередню ручну ділянку можна буде розмічати до наступного треку.${extra}`
         : `Рейс «${name}» закінчився на треку і в цій ділянці не продовжувався? `
-            + `Його не буде у списку відрізків і у звіті. Відрізки треку до ділянки залишаться.${extra}`;
+        + `Його не буде у списку відрізків і у звіті. Відрізки треку до ділянки залишаться.${extra}`;
     if (!window.confirm(question)) return;
     if (block && collapseEmptyEnded(trip, block)) {
         if (sel && sel.kind === "mark" && sel.tripUid === trip.uid) sel = null;
@@ -690,6 +736,7 @@ function joinAcross(before, after, block, dropTrip) {
         if (t.from_left) {
             t.from_left = false;
             t.ended_on_track = false;
+            t.route_chosen = false;
             for (const mark of t.marks) delete mark.anchor;
         }
         t.window_uid = before.uid;
@@ -728,20 +775,26 @@ const nearestEdit = (action, routeId, utc) => {
     return best;
 };
 
-/** Маршрут ходки, що йде безпосередньо перед блоком (лише те, що дає відрізки). */
-function prevRunRoute(block, visible) {
+/** Ходка безпосередньо перед блоком: авто-блок або ручна ходка ділянки. */
+function prevRun(block, visible) {
     let best = null;
-    const consider = (utc, routeId) => {
-        if (utc < block.start_utc && (!best || utc > best.utc)) best = { utc, routeId };
+    const consider = (utc, routeId, source) => {
+        if (utc < block.start_utc && (!best || utc > best.utc)) best = { utc, routeId, source };
     };
     for (const b of blocks) {
         const segs = visible.filter((s) => s.block_uid === b.uid);
-        if (b !== block && segs.length) consider(segs[0].period_start_utc, b.route_id);
+        if (b !== block && segs.length) consider(segs[0].period_start_utc, b.route_id, b);
     }
     for (const t of trips) {
-        if (!endedOnTrack(t) && resolveTrip(t) && tripSegments(t).length) consider(tripStart(t), t.route_id);
+        if (!endedOnTrack(t) && resolveTrip(t) && tripSegments(t).length) consider(tripStart(t), t.route_id, t);
     }
-    return best ? best.routeId : null;
+    return best;
+}
+
+/** Маршрут ходки, що йде безпосередньо перед блоком (лише те, що дає відрізки). */
+function prevRunRoute(block, visible) {
+    const run = prevRun(block, visible);
+    return run ? run.routeId : null;
 }
 
 /** Стан об'єднання блоку з попередньою ходкою: {joined, edit, utc} або null (нема з чим). */
@@ -827,11 +880,16 @@ async function changeRoute(span, routeId) {
     const what = routeId === null
         ? "Повернути маршрут, визначений програмою"
         : `Змінити маршрут ходки ${clockHm(span.start)}–${clockHm(span.end)} на «${routeName(routeId)}»`;
-    const question = `${what}? Відрізки буде перебудовано за треком і сторінка перезавантажиться. `
+    const question = `${what}? Відрізки буде перебудовано за треком. `
         + "Введені числа перенесуться туди, де збігаються зупинки й час.";
     if (!window.confirm(question)) return false;
     syncCountInput();
     $("ccSaveState").textContent = "Перебудова ходки…";
+    const keep = selectionAnchor();
+    const sidebar = $("ccSidebarBody");
+    routeBusy = true;
+    sidebar.inert = true;
+    sidebar.classList.add("is-busy");
     try {
         const resp = await fetch(cfg.routeOverrideUrl, {
             method: "POST",
@@ -849,18 +907,87 @@ async function changeRoute(span, routeId) {
         });
         const j = await resp.json().catch(() => ({}));
         if (!resp.ok || !j.ok) throw new Error(j.error || resp.status);
-        window.location.reload();
+        if (composer) closeComposer();
+        loadState(j.state || {});
+        restoreSelection(keep);
+        applyWindow();
+        render();
+        showNotices(j.warnings || []);
+        $("ccSaveState").textContent = "Маршрут змінено ✓";
         return true;
     } catch (e) {
         fail("Маршрут не змінено: " + (e.message || e));
         return false;
+    } finally {
+        routeBusy = false;
+        sidebar.inert = false;
+        sidebar.classList.remove("is-busy");
     }
 }
 
-function routeEditSelect(block, segs, index) {
+/** Що було вибрано, у вигляді, який переживе перебудову (ключі відрізків містять час). */
+function selectionAnchor() {
+    if (!sel) return null;
+    if (sel.kind === "auto") {
+        const seg = autoByKey.get(sel.key);
+        return seg ? { kind: "auto", key: sel.key, utc: seg.period_start_utc } : null;
+    }
+    return { ...sel };
+}
+
+function restoreSelection(keep) {
+    sel = null;
+    if (!keep) return;
+    if (keep.kind === "auto") {
+        const seg = autoByKey.get(keep.key)
+            || autoSegs.find((s) => s.period_start_utc <= keep.utc && keep.utc < s.period_end_utc)
+            || null;
+        if (seg) sel = { kind: "auto", key: seg.seg_key };
+    } else if (keep.kind === "mark") {
+        const trip = findTrip(keep.tripUid);
+        if (trip && trip.marks.some((m) => m.uid === keep.markUid)) sel = keep;
+    } else if (keep.kind === "window" && windowById.has(keep.uid)) {
+        sel = keep;
+    }
+}
+
+/** Повідомлення сервера після перебудови — так само, як їх показала б свіжа сторінка. */
+function showNotices(list) {
+    let box = $("ccNotices");
+    if (!list.length) {
+        box?.remove();
+        player.resizeCanvas();
+        return;
+    }
+    if (!box) {
+        box = document.createElement("div");
+        box.className = "cc-notice";
+        box.id = "ccNotices";
+        box.setAttribute("role", "note");
+        document.querySelector("#cc .cc-stage")?.before(box);
+    }
+    box.innerHTML = "";
+    for (const text of list) {
+        const item = document.createElement("div");
+        item.className = "cc-notice-item";
+        item.dataset.warning = text;
+        const span = document.createElement("span");
+        span.textContent = text;
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "cc-notice-close";
+        close.setAttribute("aria-label", "Закрити повідомлення");
+        close.textContent = "×";
+        item.append(span, close);
+        box.appendChild(item);
+    }
+    player.resizeCanvas();
+}
+
+function routeEditSelect(block, segs, index, span = null) {
     const select = document.createElement("select");
-    select.className = "cm-edit-route";
-    select.title = "Маршрут ходки: якщо програма визначила його неправильно";
+    select.className = "cm-edit-route cc-trip-route";
+    select.title = "Маршрут цієї ходки: якщо програма визначила його неправильно";
     select.setAttribute("aria-label", "Маршрут ходки");
     const choices = routes.some((r) => r.id === block.route_id) ? routes : [routeById.get(block.route_id), ...routes];
     select.innerHTML = choices.filter(Boolean).map((r) => optionHtml(r, r.name)).join("");
@@ -869,7 +996,29 @@ function routeEditSelect(block, segs, index) {
     select.addEventListener("change", async () => {
         const routeId = Number(select.value);
         if (routeId === block.route_id) return;
-        if (!(await changeRoute(pieceSpan(block, segs, index), routeId))) select.value = String(block.route_id);
+        const target = span || pieceSpan(block, segs, index);
+        if (!(await changeRoute(target, routeId))) select.value = String(block.route_id);
+    });
+    return select;
+}
+
+/** Маршрут продовження з треку: програма бере його з якоря, рахувальник може замінити. */
+function fromLeftRouteSelect(trip) {
+    const select = document.createElement("select");
+    select.className = "cm-edit-route cc-trip-route";
+    select.title = "Маршрут цієї ходки: якщо програма визначила його неправильно. "
+        + "Відмітки і кількість лишаються; початкову зупинку можна змінити під заголовком";
+    select.setAttribute("aria-label", "Маршрут ходки");
+    const choices = isUnbound(trip.route_id) ? [routeById.get(trip.route_id), ...routes] : routes;
+    select.innerHTML = choices.filter(Boolean)
+        .map((r) => optionHtml(r, r.unbound ? `⚠ ${r.name} (відв'язаний)` : r.name))
+        .join("");
+    select.value = String(trip.route_id);
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", () => {
+        const routeId = Number(select.value);
+        if (routeId === trip.route_id) return;
+        if (!setTripRoute(trip, routeId)) select.value = String(trip.route_id);
     });
     return select;
 }
@@ -987,21 +1136,31 @@ function setSelectedTime() {
     applyWindow(utc);
 }
 
-/** Початкова / кінцева зупинка ходки (лише для першої та кінцевої відмітки). */
+/** Початкова / кінцева зупинка ходки (лише для першої та кінцевої відмітки).
+ * У продовження з треку початкова зупинка — якір, доки маршрут не замінено. */
 function setTripStop(trip, field, stopId) {
-    if (!stopId || (trip.from_left && field === "start_stop_id")) return;
+    if (!stopId || (trip.from_left && field === "start_stop_id" && !trip.route_chosen)) return;
     trip[field] = stopId;
     changed();
 }
 
-/** Інший маршрут ходки: зупинки, яких у ньому немає, — на його першу / останню. */
+/** Інший маршрут ходки: зупинки, яких у ньому немає, — на його першу / останню.
+ * Для продовження з треку повернення на маршрут якоря знову фіксує початкову зупинку. */
 function setTripRoute(trip, routeId) {
-    if (trip.from_left || !routeById.has(routeId) || routeId === trip.route_id) return;
+    if (!routeById.has(routeId) || routeId === trip.route_id || !stopsOf(routeId).length) return false;
     trip.route_id = routeId;
     trip.route_name = routeName(routeId);
-    if (!hasStop(routeId, trip.start_stop_id)) trip.start_stop_id = firstStopId(routeId);
+    const left = trip.from_left ? (windowOf(trip) || {}).left : null;
+    if (left && routeId === left.route_id) {
+        trip.route_chosen = false;
+        trip.start_stop_id = left.stop_id;
+    } else {
+        if (trip.from_left) trip.route_chosen = true;
+        if (!hasStop(routeId, trip.start_stop_id)) trip.start_stop_id = firstStopId(routeId);
+    }
     if (trip.closed && !hasStop(routeId, trip.end_stop_id)) trip.end_stop_id = lastStopId(routeId);
     changed();
+    return true;
 }
 
 // ── форма «+»: відмітка на поточному часі ───────────────────────────
@@ -1047,7 +1206,7 @@ function composerContext(utc) {
 
 function contextKey(ctx) {
     return [ctx.kind, ctx.window ? ctx.window.uid : "", ctx.trip ? ctx.trip.uid : "",
-        ctx.trip ? ctx.trip.marks.length : "", ctx.after ? ctx.after.uid : "", ctx.message || ""].join(":");
+    ctx.trip ? ctx.trip.marks.length : "", ctx.after ? ctx.after.uid : "", ctx.message || ""].join(":");
 }
 
 function openComposer() {
@@ -1264,7 +1423,7 @@ function syncCountInput() {
 
 function shouldCaptureDigits() {
     const input = $("cmCount");
-    if (!input || input.disabled) return false;
+    if (routeBusy || !input || input.disabled) return false;
     const el = document.activeElement;
     if (!el || el === document.body) return true;
     return !["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName) && !el.isContentEditable;
@@ -1315,7 +1474,8 @@ function segButton(item, fromLabel, toLabel, t0, t1, onClick) {
 
 /**
  * Правка вибраної відмітки: час (з плеєра), видалення; для першої / кінцевої —
- * ще й зупинка ходки. Якір продовження з треку не змінюється (null).
+ * ще й зупинка ходки. Якір продовження з треку не змінюється (null): його
+ * початкова зупинка, якщо маршрут замінено, стоїть під заголовком ходки.
  */
 function markEditRow(trip, idx) {
     const mark = trip.marks[idx];
@@ -1334,7 +1494,10 @@ function markEditRow(trip, idx) {
             .map((r) => optionHtml(r, r.unbound ? `⚠ ${r.name} (відв'язаний)` : r.name))
             .join("");
         routeSel.value = String(trip.route_id);
-        routeSel.addEventListener("change", () => setTripRoute(trip, Number(routeSel.value)));
+        routeSel.addEventListener("change", () => {
+            const routeId = Number(routeSel.value);
+            if (!setTripRoute(trip, routeId)) routeSel.value = String(trip.route_id);
+        });
         row.appendChild(routeSel);
     }
     if (isFirst || isEnd) {
@@ -1359,66 +1522,203 @@ function markEditRow(trip, idx) {
     return row;
 }
 
-function blockEl(block, visible) {
-    const segs = visible.filter((s) => s.block_uid === block.uid);
-    // Проїзд з однієї зупинки (розворот на кінцевій) не дає відрізків.
-    // Заголовок «0/0» поряд із наступним рейсом того ж маршруту лише плутає.
-    if (!segs.length) return null;
+/** Шматки блоку між розрізами. Кожен шматок малюється окремою ходкою. */
+function blockPieces(block, segs) {
+    const splitAt = (index) => {
+        const state = segSplit(segs[index], block, index);
+        return state && state.edit ? state : null;
+    };
+    const pieces = [];
+    let start = 0;
+    for (let i = 1; i < segs.length; i++) {
+        if (!splitAt(i)) continue;
+        pieces.push({ start, segs: segs.slice(start, i), split: splitAt(start) });
+        start = i;
+    }
+    pieces.push({ start, segs: segs.slice(start), split: splitAt(start) });
+    return pieces;
+}
+
+/** Попередній авто-блок, з яким цей уже склеєний і між ними немає ділянки. */
+function absorbedInto(block, visible) {
+    const join = blockJoin(block, visible);
+    if (!join || !join.joined) return null;
+    const prev = prevRun(block, visible);
+    if (!prev || !blocks.includes(prev.source)) return null;
+    const lo = prev.source.start_utc;
+    const hi = block.start_utc;
+    if (windows.some((w) => w.start_utc > lo && w.start_utc < hi)) return null;
+    return prev.source;
+}
+
+/** Сусідні авто-блоки, склеєні в один рейс. Розріз лишається окремою ходкою. */
+function autoChains(visible) {
+    const shown = blocks.filter((b) => !b.dismissed && visible.some((s) => s.block_uid === b.uid))
+        .sort((a, b) => a.start_utc - b.start_utc);
+    const chains = [];
+    const consumed = new Set();
+    for (const block of shown) {
+        if (consumed.has(block)) continue;
+        const chain = [block];
+        consumed.add(block);
+        let prev = block;
+        for (const next of shown) {
+            if (next.start_utc <= prev.start_utc || consumed.has(next)) continue;
+            if (absorbedInto(next, visible) !== prev) break;
+            chain.push(next);
+            consumed.add(next);
+            prev = next;
+        }
+        chains.push(chain);
+    }
+    return chains;
+}
+
+/** Картки ланцюжка: склеєні блоки в одній, розріз починає наступну. */
+function chainCards(chain, visible) {
+    const cards = [];
+    let current = null;
+    for (const block of chain) {
+        const segs = visible.filter((s) => s.block_uid === block.uid);
+        for (const piece of blockPieces(block, segs)) {
+            const part = { block, segs, piece };
+            if (!current || piece.split) {
+                current = { parts: [part], split: piece.split };
+                cards.push(current);
+            } else {
+                current.parts.push(part);
+            }
+        }
+    }
+    return cards;
+}
+
+function cardSpan(card) {
+    const first = card.parts[0];
+    const last = card.parts[card.parts.length - 1];
+    return {
+        start: pieceSpan(first.block, first.segs, first.piece.start).start,
+        end: pieceSpan(last.block, last.segs, last.piece.start).end,
+    };
+}
+
+function chainEl(chain, visible) {
+    const frag = document.createDocumentFragment();
+    for (const card of chainCards(chain, visible)) frag.appendChild(cardEl(card, visible));
+    return frag;
+}
+
+/** Одна ходка: заголовок з маршрутом і лічильником, під ним її зупинки. */
+function cardEl(card, visible) {
+    const first = card.parts[0];
+    const block = first.block;
+    const allSegs = card.parts.flatMap((part) => part.piece.segs);
     const el = document.createElement("div");
-    el.className = "cc-trip ch-block";
+    el.className = "cc-trip ch-block" + (card.split ? " ch-split-run" : "");
     const head = document.createElement("div");
     head.className = "cc-trip-head";
-    const done = segs.filter((s) => isFilled(autoSel(s))).length;
-    head.innerHTML =
-        `<span class="cc-trip-name">${escapeHtml(routeName(block.route_id, block.route_name))}</span>`
-        + `<span class="cc-trip-meta">${done}/${segs.length}</span>`;
+    const done = allSegs.filter((s) => isFilled(autoSel(s))).length;
+    if (card.split) {
+        head.title = `Новий рейс з «${first.piece.segs[0].from_stop.name}»: `
+            + "та сама дорога, розділена вручну";
+    }
+    if (!readOnly) {
+        head.appendChild(routeEditSelect(block, first.segs, first.piece.start, cardSpan(card)));
+    } else {
+        const name = document.createElement("span");
+        name.className = "cc-trip-name";
+        name.textContent = routeName(block.route_id, block.route_name);
+        head.appendChild(name);
+    }
+    const tail = document.createElement("span");
+    tail.className = "cc-trip-tail";
+    const meta = document.createElement("span");
+    meta.className = "cc-trip-meta";
+    meta.textContent = `${done}/${allSegs.length}`;
+    tail.appendChild(meta);
+    if (card.split && !readOnly) {
+        const merge = document.createElement("button");
+        merge.type = "button";
+        merge.className = "ch-merge-btn";
+        merge.textContent = "Об'єднати";
+        merge.title = "Прибрати розділення: рахувати одним рейсом з попередніми відрізками";
+        merge.addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggleSegSplit(first.piece.segs[0], block, first.piece.start);
+        });
+        tail.appendChild(merge);
+    }
+    head.appendChild(tail);
     el.appendChild(head);
-    const override = overrideOf(block);
-    if (override) {
-        el.appendChild(runNote("Маршрут вибрано вручну", "Повернути", "Повернути маршрут, визначений програмою",
-            () => changeRoute({ start: override.start_utc, end: override.end_utc }, null)));
-    }
-    const join = blockJoin(block, visible);
-    if (join && join.joined) {
-        el.appendChild(runNote("Продовження попередньої ходки — один рейс у звіті", "Розділити",
-            "Рахувати окремою ходкою", () => toggleBlockJoin(block)));
-    } else if (join && !readOnly) {
-        const joinBtn = document.createElement("button");
-        joinBtn.type = "button";
-        joinBtn.className = "cm-end-on-track";
-        joinBtn.textContent = "Об'єднати з попередньою ходкою";
-        joinBtn.title = "Попередня ходка того ж маршруту і ця — один рейс (у звіті й виручці)";
-        joinBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleBlockJoin(block); });
-        el.appendChild(joinBtn);
-    }
-    segs.forEach((seg, index) => {
-        const item = autoSel(seg);
-        const split = segSplit(seg, block, index);
-        if (split && split.edit) {
-            el.appendChild(runNote(`Ходку розділено: новий рейс з «${seg.from_stop.name}»`, "Об'єднати",
-                "Прибрати розділення: рахувати одним рейсом з попередніми відрізками",
-                () => toggleSegSplit(seg, block, index)));
+
+    for (const part of card.parts) {
+        if (part !== first) {
+            el.appendChild(joinSeam(part.block));
+        } else if (part.piece.start === 0) {
+            const override = overrideOf(block);
+            if (override) {
+                el.appendChild(runNote("Маршрут вибрано вручну", "Повернути",
+                    "Повернути маршрут, визначений програмою",
+                    () => changeRoute({ start: override.start_utc, end: override.end_utc }, null)));
+            }
+            const join = blockJoin(block, visible);
+            if (join && join.joined) {
+                el.appendChild(runNote("Продовження попередньої ходки — один рейс у звіті", "Розділити",
+                    "Рахувати окремою ходкою", () => toggleBlockJoin(block)));
+            } else if (join && !readOnly) {
+                const joinBtn = document.createElement("button");
+                joinBtn.type = "button";
+                joinBtn.className = "cm-end-on-track";
+                joinBtn.textContent = "Об'єднати з попередньою ходкою";
+                joinBtn.title = "Попередня ходка того ж маршруту і ця — один рейс (у звіті й виручці)";
+                joinBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleBlockJoin(block); });
+                el.appendChild(joinBtn);
+            }
         }
-        el.appendChild(segButton(item, seg.from_stop.name, seg.to_stop.name,
-            seg.period_start_utc, seg.period_end_utc, () => selectAuto(seg.seg_key)));
-        if (!readOnly && isSelected(item)) {
-            const row = document.createElement("div");
-            row.className = "cm-edit";
-            row.appendChild(routeEditSelect(block, segs, index));
-            if (split && !split.edit) {
+        const override = part !== first ? overrideOf(part.block) : null;
+        if (override) {
+            el.appendChild(runNote("Маршрут вибрано вручну", "Повернути",
+                "Повернути маршрут, визначений програмою",
+                () => changeRoute({ start: override.start_utc, end: override.end_utc }, null)));
+        }
+        part.piece.segs.forEach((seg, offset) => {
+            const index = part.piece.start + offset;
+            const item = autoSel(seg);
+            el.appendChild(segButton(item, seg.from_stop.name, seg.to_stop.name,
+                seg.period_start_utc, seg.period_end_utc, () => selectAuto(seg.seg_key)));
+            const split = segSplit(seg, part.block, index);
+            if (!readOnly && isSelected(item) && split && !split.edit) {
+                const row = document.createElement("div");
+                row.className = "cm-edit";
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.className = "cm-end-on-track";
                 btn.textContent = `Розділити ходку на «${seg.from_stop.name}»`;
                 btn.title = `Рейс закінчився на «${seg.from_stop.name}»: пасажири виходять тут, `
                     + "далі рахувати окремим рейсом того ж маршруту";
-                btn.addEventListener("click", (e) => { e.stopPropagation(); toggleSegSplit(seg, block, index); });
+                btn.addEventListener("click", (e) => { e.stopPropagation(); toggleSegSplit(seg, part.block, index); });
                 row.appendChild(btn);
+                el.appendChild(row);
             }
-            el.appendChild(row);
-        }
-    });
+        });
+    }
     return el;
+}
+
+/** Місце склейки двох ходок програми всередині одного блока. */
+function joinSeam(block) {
+    const row = document.createElement("div");
+    row.className = "ch-join-seam";
+    if (!readOnly) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ch-merge-btn";
+        btn.textContent = "Розділити";
+        btn.title = "Знову дві ходки, як визначила програма";
+        btn.addEventListener("click", (e) => { e.stopPropagation(); toggleBlockJoin(block); });
+        row.appendChild(btn);
+    }
+    return row;
 }
 
 function runNote(text, actionText, actionTitle, onAction) {
@@ -1455,7 +1755,9 @@ function tripEl(trip, w) {
     let warn = false;
     if (isUnbound(trip.route_id)) {
         meta = "⚠ маршрут";
-        metaTitle = "Маршрут більше не прив'язаний до машини — змініть маршрут ходки (клік на перший відрізок)";
+        metaTitle = trip.from_left
+            ? "Маршрут більше не прив'язаний до машини — оберіть інший у заголовку ходки"
+            : "Маршрут більше не прив'язаний до машини — змініть маршрут ходки (клік на перший відрізок)";
         warn = true;
     } else if (trip.closed && !resolved) {
         meta = "⚠ зупинки";
@@ -1463,13 +1765,23 @@ function tripEl(trip, w) {
         warn = true;
     }
     // «0/0» у відкритої ходки без закритих відрізків нічого не рахує.
-    // Назву маршруту (зокрема визначену треком у from_left) показуємо завжди.
+    // Назву маршруту показуємо завжди; у продовження з треку це список, як у авто-ходки.
     const showMeta = warn || closedSegs.length > 0;
-    head.innerHTML =
-        `<span class="cc-trip-name">${escapeHtml(routeName(trip.route_id, trip.route_name))}</span>`
-        + (showMeta
-            ? `<span class="cc-trip-meta"${metaTitle ? ` title="${escapeHtml(metaTitle)}"` : ""}>${meta}</span>`
-            : "");
+    if (!readOnly && trip.from_left) {
+        head.appendChild(fromLeftRouteSelect(trip));
+    } else {
+        const name = document.createElement("span");
+        name.className = "cc-trip-name";
+        name.textContent = routeName(trip.route_id, trip.route_name);
+        head.appendChild(name);
+    }
+    if (showMeta) {
+        const metaEl = document.createElement("span");
+        metaEl.className = "cc-trip-meta";
+        if (metaTitle) metaEl.title = metaTitle;
+        metaEl.textContent = meta;
+        head.appendChild(metaEl);
+    }
     if (!readOnly) {
         const tools = document.createElement("span");
         tools.className = "cm-trip-tools";
@@ -1493,6 +1805,17 @@ function tripEl(trip, w) {
         endBtn.title = "Рейс не продовжувався в цій ділянці: прибрати його зі списку відрізків і зі звіту";
         endBtn.addEventListener("click", (e) => { e.stopPropagation(); endTripOnTrack(trip); });
         el.appendChild(endBtn);
+    }
+    if (!readOnly && trip.route_chosen) {
+        const row = document.createElement("div");
+        row.className = "cm-edit";
+        const label = "Початкова зупинка ходки";
+        const stopSel = stopSelect(trip.route_id, trip.start_stop_id, label);
+        stopSel.title = "Початкова зупинка на обраному маршруті";
+        stopSel.addEventListener("click", (e) => e.stopPropagation());
+        stopSel.addEventListener("change", () => setTripStop(trip, "start_stop_id", Number(stopSel.value)));
+        row.appendChild(stopSel);
+        el.appendChild(row);
     }
 
     for (const seg of segs) {
@@ -1606,6 +1929,9 @@ function renderSidebar() {
     const manual = trips.flatMap(tripSegments).filter((s) => s.to);
     const done = visible.filter((s) => isFilled(autoSel(s))).length + manual.filter(isFilled).length;
     $("ccSegProgress").textContent = `${done} / ${visible.length + manual.length}`;
+    const keepScroll = body.scrollTop;
+    const shouldReveal = revealActive;
+    revealActive = false;
     body.innerHTML = "";
 
     if (!blocks.length && !windows.length) {
@@ -1617,7 +1943,9 @@ function renderSidebar() {
     }
 
     const items = [
-        ...blocks.filter((b) => !b.dismissed).map((b) => ({ utc: b.start_utc, order: 1, el: () => blockEl(b, visible) })),
+        ...autoChains(visible).map((chain) => ({
+            utc: chain[0].start_utc, order: 1, el: () => chainEl(chain, visible),
+        })),
         ...windows.map((w) => ({ utc: w.start_utc, order: 0, el: () => windowEl(w) })),
     ].sort((a, b) => a.utc - b.utc || a.order - b.order);
     for (const item of items) {
@@ -1625,14 +1953,16 @@ function renderSidebar() {
         if (node) body.appendChild(node);
     }
 
-    // Прокручуємо лише список (scrollIntoView зсунув би й саму сторінку).
+    // Очищення списку скидає прокрутку. Повертаємо її; до вибраного
+    // їдемо лише коли вибір змінився (scrollIntoView зсунув би й сторінку).
+    body.scrollTop = keepScroll;
+    if (!shouldReveal) return;
     const active = body.querySelector(".is-active");
-    if (active) {
-        const b = body.getBoundingClientRect();
-        const a = active.getBoundingClientRect();
-        if (a.top < b.top) body.scrollTop -= b.top - a.top;
-        else if (a.bottom > b.bottom) body.scrollTop += a.bottom - b.bottom;
-    }
+    if (!active) return;
+    const b = body.getBoundingClientRect();
+    const a = active.getBoundingClientRect();
+    if (a.top < b.top) body.scrollTop -= b.top - a.top;
+    else if (a.bottom > b.bottom) body.scrollTop += a.bottom - b.bottom;
 }
 
 function renderCount() {
@@ -1693,6 +2023,7 @@ function chronologyPayload() {
         window_uid: t.window_uid,
         from_left: t.from_left,
         ended_on_track: !!(t.from_left && t.ended_on_track),
+        route_chosen: !!(t.from_left && t.route_chosen),
         route_id: t.route_id,
         route_name: routeName(t.route_id, t.route_name),
         closed: t.closed,
@@ -1811,6 +2142,7 @@ const isPlusKey = (e) => e.key === "+" || e.code === "NumpadAdd";
 
 /** Фокус там, де Enter/Shift/цифри мають працювати як гарячі клавіші панелі. */
 function hotkeysAllowed() {
+    if (routeBusy) return false;
     const el = document.activeElement;
     if (!el || el === document.body) return true;
     if (el === $("cmCount") || el.type === "range") return true;
@@ -1884,15 +2216,7 @@ function bindEditor() {
 player.bindControls();
 bindSidebarToggle();
 bindEditor();
-for (const snap of dismissals) {
-    const block = blocks.find((b) => b.uid === snap.block_uid);
-    if (block) block.dismissed = true;
-}
-for (const trip of trips.filter(endedOnTrack)) {
-    const block = emptyLeftBlock(trip);
-    if (block && !block.dismissed) collapseEmptyEnded(trip, block);
-}
-sortTrips();
+loadState(cfg);
 render();
 
 (async () => {

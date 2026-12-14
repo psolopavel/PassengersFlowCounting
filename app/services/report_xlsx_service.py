@@ -3,8 +3,8 @@
 Чисті функції: DTO з report_data_service -> bytes. Без БД і мережі.
 
   * місто    — один аркуш «Звіт»;
-  * міжмісто — «Підсумок», «Ходки», «Поїздки» (з цінами тарифу), «Відрізки»,
-    «Виручка» (та сама таблиця, що на екрані деталізації дня);
+  * міжмісто — «Підсумок», «Виручка» (та сама таблиця, що на екрані деталізації
+    дня), «Ходки», «Поїздки» (з цінами тарифу), «Відрізки»;
   * загальний звіт за період — один аркуш «Виручка» (машини × дні).
 """
 
@@ -451,7 +451,7 @@ def _intercity_revenue(ws: Worksheet, report: IntercityReport) -> None:
             row += 1
 
         ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=4)
-        label = ws.cell(row=row, column=1, value="Ітого:")
+        label = ws.cell(row=row, column=1, value="Всього:")
         label.font = _BOLD
         label.alignment = Alignment(vertical="center")
         total_cell = ws.cell(
@@ -500,10 +500,10 @@ def build_intercity_xlsx(report: IntercityReport) -> bytes:
     summary = wb.active
     summary.title = "Підсумок"
     _intercity_summary(summary, report)
+    _intercity_revenue(wb.create_sheet("Виручка", 1), report)
     _intercity_runs(wb.create_sheet("Ходки"), report)
     _intercity_trips(wb.create_sheet("Поїздки"), report)
     _intercity_segments(wb.create_sheet("Відрізки"), report)
-    _intercity_revenue(wb.create_sheet("Виручка"), report)
     return _to_bytes(wb)
 
 

@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -11,11 +11,13 @@ from starlette.status import HTTP_303_SEE_OTHER
 from app.config import get_settings
 from app.database import get_db, get_routes_db
 from app.routers import admin, api_v1, auth, cars, counters, panel, schedules, tariffs
+from app.services import media_service
 from app.security import (
     SESSION_MAX_AGE,
     NotAuthenticated,
     NotAuthorized,
     get_current_user,
+    require_panel_access,
 )
 from app.templating import flash
 
@@ -36,6 +38,24 @@ app.add_middleware(
 )
 
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+
+@app.get("/sdk-photos/{camera}/{day_folder}/{filename}")
+def sdk_photo(
+    camera: str,
+    day_folder: str,
+    filename: str,
+    _user=Depends(require_panel_access),
+):
+    """Кадр SDK с диска этого сервера. Путь проверяет media_service (без .. и чужих имён)."""
+    path = media_service.resolve_sdk_photo(camera, day_folder, filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail="photo not found")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @app.middleware("http")

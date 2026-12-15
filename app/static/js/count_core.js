@@ -232,7 +232,14 @@ export class MultiCamPlayer {
         const overlay = $("ccOverlay");
         try {
             const resp = await fetch(url);
-            this.media = await resp.json();
+            const text = await resp.text();
+            let data = null;
+            try { data = JSON.parse(text); } catch (_) { }
+            if (!resp.ok || !data || data.error) {
+                const reason = (data && data.error) || text.trim().split("\n").slice(-1)[0] || resp.statusText;
+                throw new Error(`HTTP ${resp.status}: ${reason}`);
+            }
+            this.media = data;
         } catch (e) {
             if (overlay) overlay.textContent = "Не вдалося завантажити медіа: " + (e.message || e);
             return false;

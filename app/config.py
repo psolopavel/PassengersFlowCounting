@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     # false — если на сервере CERTIFICATE_VERIFY_FAILED (неполная цепочка cert на vcpdata).
     media_ssl_verify: bool = True
 
+    # Фото салона, которые SDK пишет на этот же сервер (не через PHP на vcpdata).
+    # Пустая строка — источник выключен. Каталог: {root}/{camera}/DD_MM_YY/f.HH_MM_SS_d.jpg
+    sdk_photo_root: str = "/mnt/storage/vidin"
+    # Префикс URL, по которому браузер забирает эти файлы (тот же хост, что и панель).
+    sdk_photo_url_prefix: str = "/sdk-photos"
+
     # Пороги алгоритма определения маршрутов по треку (межгород).
     # Значения из TrackGapFiller + разумные дефолты; можно переопределить в .env.
     route_corridor_m: int = 500       # ширина коридора маршрута

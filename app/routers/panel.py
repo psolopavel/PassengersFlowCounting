@@ -28,6 +28,7 @@ from app.services import summary_service
 from app.services.counting_session_service import count_type_for_panel
 from app.services.schedule_service import normalize_type
 from app.templating import flash, render
+from app.utils.debug_log import debug_exc
 from app.utils.local_tz import local_today
 
 router = APIRouter(prefix="/panel")
@@ -407,7 +408,11 @@ def count_media(
     if car is None:
         return JSONResponse({"error": "car_not_found"}, status_code=404)
     ref_day = _parse_day(day) or _today_local()
-    payload = counting_build_service.fetch_city_media(car, ref_day, gps_db)
+    try:
+        payload = counting_build_service.fetch_city_media(car, ref_day, gps_db)
+    except Exception as exc:  # noqa: BLE001 — плеер ждёт JSON, а не трейс
+        debug_exc(f"[media] car={car_id} day={ref_day}: fetch_city_media упал", tag="media", exc=exc)
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
     return JSONResponse(payload)
 
 

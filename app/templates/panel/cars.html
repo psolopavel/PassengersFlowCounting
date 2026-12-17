@@ -1,7 +1,7 @@
 {% extends "counter_base.html" %}
 {% block title %}Машини на підрахунок{% endblock %}
 
-{% set cparam = (type_qs ~ ('&counter_id=' ~ selected_counter_id if (is_manager_view and selected_counter_id) else ''))
+{% set cparam = (type_qs ~ ('&counter_id=' ~ selected_counter_id if (can_pick_counter and selected_counter_id) else ''))
 %}
 
 {% macro car_row(row, ref_day, selected_counter_id) %}
@@ -98,7 +98,7 @@
                     ✓ {{ row.button_label }}{% if row.other_counter_name %} · {{ row.other_counter_name }}{% endif %}
                 </span>
                 {% else %}
-                <span class="btn btn-locked" title="Доступ відкриється після завершення роботи авто за розкладом">
+                <span class="btn btn-locked" title="{{ row.locked_hint or 'Доступ відкриється після завершення роботи авто за розкладом' }}">
                     <img src="../../static/images/lock.svg" alt="" class="icon-lock"> {{ row.button_label }}
                 </span>
                 {% endif %}
@@ -244,11 +244,15 @@
     </div>
 
     <div class="panel-toolbar-right">
-        {% if is_manager_view %}
+        {% if can_pick_counter %}
         <form method="get" action="/panel/" class="counter-picker">
             <input type="hidden" name="day" value="{{ ref_day.isoformat() }}">
             <select name="counter_id" onchange="this.form.submit()">
+                {% if is_manager_view %}
                 <option value="">— оберіть рахувальника —</option>
+                {% else %}
+                <option value="">Мій розклад</option>
+                {% endif %}
                 {% for c in counters %}
                 <option value="{{ c.id }}" {% if selected_counter_id==c.id %}selected{% endif %}>
                     {{ c.name or c.email }}
@@ -259,11 +263,15 @@
         {% endif %}
 
         {% if view %}
+        {% if prep_view %}
+        <span class="badge" title="Видно лише машини гібриду цього рахувальника">Підготовка гібриду</span>
+        {% else %}
         <a class="btn btn-sm panel-type-switch"
-            href="/panel/?day={{ ref_day.isoformat() }}&type={{ other_panel_type }}{% if is_manager_view and selected_counter_id %}&counter_id={{ selected_counter_id }}{% endif %}"
+            href="/panel/?day={{ ref_day.isoformat() }}&type={{ other_panel_type }}{% if can_pick_counter and selected_counter_id %}&counter_id={{ selected_counter_id }}{% endif %}"
             title="Перейти до режиму «{{ other_mode_label }}»">
             {{ other_mode_label }} ({{ other_pending_count }})
         </a>
+        {% endif %}
         <label class="check check-inline">
             <input type="checkbox" id="onlyPending">
             Лише не підраховані

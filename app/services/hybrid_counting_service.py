@@ -839,7 +839,11 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
     trip_routes: list[tuple[int, str]] = []
     trip_segs: list[list[dict]] = []
     block_trip: dict[str, int] = {}
-    carry: tuple[int, str] | None = None
+    # Ходка вікна вже покрила під'їзд до першої зупинки блоку. Ведучий
+    # assumed_start цього блоку в звіт не входить — його немає і в списку.
+    # Тримаємо до самого блоку: між вікном і проїздом може лежати інше вікно
+    # або чужий блок, інакше порожній відрізок лишається і блокує збереження.
+    pending: dict[str, int] = {}
 
     def new_trip(route_id: int, route_name: str) -> int:
         trip_routes.append((route_id, route_name))
@@ -849,12 +853,11 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
     for _start, _order, kind, item in items:
         if kind == "block":
             if item.get("dismissed"):
-                if carry is not None and carry[1] == item["uid"]:
-                    carry = None
+                pending.pop(item["uid"], None)
                 continue
-            continued = carry is not None and carry[1] == item["uid"]
-            tid = carry[0] if continued else new_trip(item["route_id"], item["route_name"])
-            carry = None
+            continued_tid = pending.pop(item["uid"], None)
+            continued = continued_tid is not None
+            tid = continued_tid if continued else new_trip(item["route_id"], item["route_name"])
             block_trip[item["uid"]] = tid
             for seg in autos_by_block.get(item["uid"], []):
                 if continued and seg.get("assumed_start"):
@@ -863,7 +866,6 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
             continue
         window = item
         trips = [t for t in by_window.get(window["uid"], []) if not t.get("ended_on_track")]
-        carry = None
         for i, trip in enumerate(trips):
             route = routes.get(trip["route_id"])
             resolved = resolve_trip(trip, window, route, i == len(trips) - 1)
@@ -876,7 +878,7 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
                 tid = new_trip(trip["route_id"], trip.get("route_name") or "")
             trip_segs[tid].extend(_manual_segments(trip, window, route, resolved))
             if resolved["continues"]:
-                carry = (tid, window["right"]["block_uid"])
+                pending[window["right"]["block_uid"]] = tid
 
     runs = sorted(
         (

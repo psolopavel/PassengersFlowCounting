@@ -189,6 +189,18 @@ endif -%}
             <div class="stat-lbl">Витрачено часу</div>
         </div>
 
+        {% if result.summary.prepared %}
+        <div class="card stat-card" title="Дні гібриду, підготовлені для інших рахувальників">
+            <div class="stat-num">{{ result.summary.prepared }}</div>
+            <div class="stat-lbl">Підготовлено гібриду</div>
+        </div>
+
+        <div class="card stat-card">
+            <div class="stat-num">{{ fmt_time(result.summary.prep_time_sec) }}</div>
+            <div class="stat-lbl">Час на підготовку</div>
+        </div>
+        {% endif %}
+
     </div>
 
 

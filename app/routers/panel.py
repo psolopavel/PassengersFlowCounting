@@ -1,7 +1,8 @@
 """Панель рахувальника: список машин, які треба порахувати за обраний день.
 
 Доступна рахувальникам (бачать себе) і менеджерам (обирають рахувальника
-у випадаючому списку для перегляду).
+у випадаючому списку для перегляду). Підготовщик гібриду теж обирає
+рахувальника, але працює лише з його днями гібриду (hybrid_prep_service).
 """
 
 import json
@@ -19,6 +20,7 @@ from app.services import car_service as car_svc
 from app.services import counting_build_service
 from app.services import counting_session_service as css
 from app.services import hybrid_counting_service as hybrid_svc
+from app.services import hybrid_prep_service as prep_svc
 from app.services import manual_chronology_service as manual_svc
 from app.services import panel_service as svc
 from app.services import route_check_service
@@ -47,11 +49,143 @@ def _today_local() -> date:
     return local_today()
 
 
-def _target_counter_id(user: User, counter_id: int | None) -> int:
-    """Рахувальник работает за себя; менеджер — за выбранного (counter_id)."""
-    if user.is_manager and counter_id:
-        return int(counter_id)
-    return int(user.id)
+MODE_MANAGER = "manager"
+MODE_SELF = "self"
+MODE_PREP = "prep"
+
+# Що можна робити з сесією (_session_rule).
+RULE_EDIT = "edit"
+RULE_COUNTS = "counts"  # лише кількість людей: розмітка гібриду зафіксована
+RULE_VIEW = "view"
+RULE_DENY = "deny"
+
+
+class _Access:
+    """Хто працює на сторінці і за кого: target_id — власник сесій (counter_id)."""
+
+    def __init__(self, user: User, target_id: int, mode: str) -> None:
+        self.user = user
+        self.target_id = target_id
+        self.mode = mode
+
+    @property
+    def is_prep(self) -> bool:
+        return self.mode == MODE_PREP
+
+    @property
+    def acting_for_other(self) -> bool:
+        return self.target_id != int(self.user.id)
+
+
+def _parse_counter_id(value) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _access(db: Session, user: User, counter_id) -> _Access | None:
+    """Рахувальник — за себе; менеджер — за будь-кого; підготовщик — за рахувальника
+    з count_after_check. None — чужий counter_id, до якого доступу немає."""
+    cid = _parse_counter_id(counter_id)
+    if user.is_manager:
+        return _Access(user, cid or int(user.id), MODE_MANAGER)
+    if cid and cid != int(user.id):
+        if not user.is_hybrid_preparer or not prep_svc.is_prep_target(db.get(User, cid)):
+            return None
+        return _Access(user, cid, MODE_PREP)
+    return _Access(user, int(user.id), MODE_SELF)
+
+
+def _is_hybrid_day(car, session, data: dict | None, panel_type: str, route_kind: str | None) -> bool:
+    if panel_type == "final_stops" or (session is not None and session.kind == css.FINAL_STOP_KIND):
+        return False
+    if data and data.get("kind"):
+        return prep_svc.is_hybrid_data(data)
+    return prep_svc.is_hybrid_car(car, route_kind or (data or {}).get("route_kind_choice"))
+
+
+def _session_rule(
+    acc: _Access, car, session, panel_type: str, route_kind: str | None = None,
+) -> str:
+    """Доступ до дня: session=None — сесії ще немає (route_kind — обраний тип)."""
+    if acc.mode == MODE_MANAGER:
+        return RULE_EDIT
+    data = css.load_data(session) if session is not None else None
+    hybrid = car is not None and _is_hybrid_day(car, session, data, panel_type, route_kind)
+    if acc.is_prep:
+        if not hybrid:
+            return RULE_DENY
+        if session is not None and (session.status == "ready" or prep_svc.is_unlocked(session)):
+            return RULE_VIEW
+        return RULE_EDIT
+    if not hybrid or not acc.user.counts_after_check:
+        return RULE_EDIT
+    if prep_svc.is_unlocked(session):
+        return RULE_COUNTS
+    if session is not None and session.status == "ready":
+        return RULE_VIEW
+    return RULE_DENY
+
+
+def _deny_message(acc: _Access | None) -> str:
+    if acc is not None and acc.is_prep:
+        return "Підготовщику доступні лише дні гібриду, які ще не розблоковано"
+    if acc is not None and acc.user.counts_after_check:
+        return "Цей день гібриду ще готує підготовщик — підрахунок відкриється після розблокування"
+    return "Немає доступу до цього підрахунку"
+
+
+def _denied_json() -> JSONResponse:
+    return JSONResponse({"ok": False, "error": "access_denied"}, status_code=403)
+
+
+def _deny_redirect(request: Request, acc: _Access | None, ref_day: date, type_qs: str):
+    flash(request, _deny_message(acc), "error")
+    url = f"/panel/?day={ref_day.isoformat()}{type_qs}"
+    if acc is not None:
+        url += _counter_qs(acc)
+    return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
+
+
+def _own_time(acc: _Access, body: dict) -> int:
+    """add_time_sec у time_spent_sec власника; час підготовщика йде в prep_time_sec."""
+    return 0 if acc.is_prep else int(body.get("add_time_sec") or 0)
+
+
+def _track_prep_time(db: Session, acc: _Access, session, body: dict) -> None:
+    if acc.is_prep:
+        prep_svc.add_prep_time(db, session, acc.user, int(body.get("add_time_sec") or 0))
+
+
+def _save_hybrid_body(db: Session, acc: _Access, rule: str, session, body: dict) -> None:
+    """Автосейв / збереження гібриду з браузера.
+
+    RULE_COUNTS: розмітка лишається збереженою, приймаються лише кількості людей;
+    перша зміна чисел фіксує count_started_at (далі заблокувати день не можна).
+    """
+    counts, chronology = body.get("counts"), body.get("chronology")
+    dismissals = body.get("dismissals") if isinstance(body.get("dismissals"), list) else None
+    run_edits = body.get("run_edits") if isinstance(body.get("run_edits"), list) else None
+    before = None
+    if rule == RULE_COUNTS:
+        data = css.load_data(session) or {}
+        before = prep_svc.counts_fingerprint(data)
+        chronology = prep_svc.counts_only_chronology(data.get("chronology"), chronology)
+        dismissals = run_edits = None
+    css.save_hybrid(
+        db, session,
+        counts=counts,
+        chronology=chronology,
+        dismissals=dismissals,
+        run_edits=run_edits,
+        add_time_sec=_own_time(acc, body),
+    )
+    _track_prep_time(db, acc, session, body)
+    if before is not None and prep_svc.counts_fingerprint(css.load_data(session)) != before:
+        prep_svc.mark_count_started(db, session)
 
 
 def _parse_route_kind(value: str) -> str | None:
@@ -83,21 +217,38 @@ def cars_view(
 ):
     today_local = _today_local()
     ref_day = _parse_day(day) or today_local
-    panel_type = _parse_panel_type(type)
-    other_type = _other_panel_type(panel_type)
-    type_qs = _panel_type_qs(panel_type)
 
     counters: list[User] = []
+    viewer = svc.VIEWER_DEFAULT
     if user.is_manager:
         counters = svc.list_counters(db)
         target_id = counter_id
+    elif user.is_hybrid_preparer:
+        counters = prep_svc.list_prep_targets(db)
+        target_id = int(user.id)
+        if counter_id and int(counter_id) != int(user.id):
+            if not any(int(c.id) == int(counter_id) for c in counters):
+                flash(request, "Цей рахувальник недоступний для підготовки", "error")
+                return RedirectResponse(f"/panel/?day={ref_day.isoformat()}", status_code=HTTP_303_SEE_OTHER)
+            target_id = int(counter_id)
+            viewer = svc.VIEWER_PREP
     else:
         target_id = int(user.id)
+        if user.counts_after_check:
+            viewer = svc.VIEWER_CHECK
+    prep_view = viewer == svc.VIEWER_PREP
+
+    # Гібрид буває лише в режимі «Цілий день».
+    panel_type = "whole_day" if prep_view else _parse_panel_type(type)
+    other_type = _other_panel_type(panel_type)
+    type_qs = _panel_type_qs(panel_type)
 
     common = {
         "current_user": user,
         "active_page": "cars",
         "is_manager_view": user.is_manager,
+        "can_pick_counter": user.is_manager or user.is_hybrid_preparer,
+        "prep_view": prep_view,
         "counters": counters,
         "selected_counter_id": target_id,
         "ref_day": ref_day,
@@ -121,42 +272,72 @@ def cars_view(
             pending_days=[], flexible_weeks=[], **common,
         )
 
-    selected = user if not user.is_manager else db.get(User, target_id)
+    selected = user if target_id == int(user.id) else db.get(User, target_id)
     pending_days = svc.get_pending_days_summary(
-        db, counter_id=target_id, schedule_type=panel_type,
+        db, counter_id=target_id, schedule_type=panel_type, only_hybrid=prep_view,
     )
     flexible_weeks = svc.get_flexible_weeks_summary(
-        db, counter_id=target_id, schedule_type=panel_type,
+        db, counter_id=target_id, schedule_type=panel_type, only_hybrid=prep_view,
     )
     view = svc.get_panel_view(
         db, gps_db, counter_id=target_id, ref_day=ref_day,
-        schedule_type=panel_type,
+        schedule_type=panel_type, viewer=viewer,
     )
-    other_view = svc.get_panel_view(
-        db, gps_db, counter_id=target_id, ref_day=ref_day,
-        schedule_type=other_type,
-    )
+    other_pending_count = 0
+    if not prep_view:
+        other_view = svc.get_panel_view(
+            db, gps_db, counter_id=target_id, ref_day=ref_day,
+            schedule_type=other_type, viewer=viewer,
+        )
+        other_pending_count = other_view["pending_count"]
     return render(
         request, "panel/cars.html",
         counter=selected, view=view, pending_days=pending_days,
         flexible_weeks=flexible_weeks,
-        other_pending_count=other_view["pending_count"],
+        other_pending_count=other_pending_count,
         **common,
     )
 
 
-def _counter_qs(user: User, counter_id: int | None, target_id: int) -> str:
-    """Хвост ?counter_id= для менеджера, который смотрит за рахувальника."""
-    return f"&counter_id={target_id}" if (user.is_manager and counter_id) else ""
+def _counter_qs(acc: _Access) -> str:
+    """Хвост &counter_id= для менеджера / підготовщика, який працює за рахувальника."""
+    return f"&counter_id={acc.target_id}" if acc.acting_for_other else ""
 
 
-def _count_qs(
-    user: User, counter_id: int | None, target_id: int, panel_type: str
-) -> str:
-    qs = _counter_qs(user, counter_id, target_id)
+def _count_qs(acc: _Access, panel_type: str) -> str:
+    qs = _counter_qs(acc)
     if panel_type != "whole_day":
         qs += f"&type={panel_type}"
     return qs
+
+
+def _prep_controls(db: Session, gps_db: Session, acc: _Access, car, session, data: dict) -> dict | None:
+    """Кнопки «Розблокувати» / «Заблокувати» на сторінці гібриду.
+
+    Підготовщику — завжди; менеджеру — коли власник сесії рахує після перевірки.
+    """
+    if acc.mode == MODE_SELF or session.status != "in_progress":
+        return None
+    if acc.mode == MODE_MANAGER:
+        owner = db.get(User, acc.target_id)
+        if owner is None or not owner.counts_after_check:
+            return None
+    unlocked = prep_svc.is_unlocked(session)
+    started = prep_svc.count_started(session)
+    warning = None
+    if not unlocked:
+        imei = svc._normalize_imei(car.imei) if car.imei else ""
+        ls_map, _err, _found = svc._last_seen_map(gps_db, {imei} if imei else set())
+        warning = prep_svc.tracker_warning(data, ls_map.get(imei))
+    return {
+        "unlocked": unlocked,
+        "countStarted": started,
+        "canRelock": prep_svc.can_relock(session),
+        "stateLabel": prep_svc.state_label_for(unlocked, started),
+        "unlockUrl": f"/panel/count/{car.id}/unlock",
+        "lockUrl": f"/panel/count/{car.id}/lock",
+        "trackerWarning": warning,
+    }
 
 
 def _hybrid_state(data: dict) -> dict:
@@ -196,13 +377,16 @@ def count_view(
 
     Незавершена сесія (in_progress) при відкритті звіряє GPS за день. Якщо трек
     змінився, відрізки пересобираются, уже введені числа лишаються на тих самих
-    часових інтервалах.
+    часових інтервалах. Розблокований день гібриду не пересобирається.
     """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     count_type = count_type_for_panel(panel_type)
+    acc = _access(db, user, counter_id)
+    if acc is None:
+        return _deny_redirect(request, None, ref_day, _panel_type_qs(panel_type))
+    target_id = acc.target_id
     read_only = mode == "view"
 
     session = None
@@ -210,6 +394,12 @@ def count_view(
     if car is not None:
         session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
         data = css.load_data(session) if session else None
+        rule = _session_rule(acc, car, session, panel_type)
+        if rule == RULE_DENY:
+            return _deny_redirect(request, acc, ref_day, _panel_type_qs(panel_type))
+        if rule == RULE_VIEW:
+            read_only = True
+        structure_locked = read_only or rule == RULE_COUNTS
 
     if (
         car is not None
@@ -218,6 +408,7 @@ def count_view(
         and not read_only
         and session.status == "in_progress"
         and data.get("kind") != "city"
+        and not prep_svc.is_unlocked(session)
     ):
         css.refresh_session_if_track_changed(
             db, gps_db, routes_db, session, car,
@@ -227,7 +418,7 @@ def count_view(
     if car is not None and data is not None and data.get("kind") in (
         "city", "intercity", "final_stop"
     ):
-        qs = _count_qs(user, counter_id, target_id, panel_type)
+        qs = _count_qs(acc, panel_type)
         panel_mode_label = svc.PANEL_TYPE_LABELS.get(panel_type, "")
         routes_viewer_href = (
             f"/panel/count/{car.id}/routes-viewer?day={ref_day.isoformat()}{qs}"
@@ -237,7 +428,7 @@ def count_view(
             "carId": car.id,
             "imei": car.imei,
             "dayIso": ref_day.isoformat(),
-            "counterId": target_id if (user.is_manager and counter_id) else None,
+            "counterId": target_id if acc.acting_for_other else None,
             "panelType": panel_type,
             "cameras": car.cameras or [],
             "source": car.count_source,
@@ -296,12 +487,17 @@ def count_view(
             config.update(_hybrid_state(data))
             config["runEditTolSec"] = run_edit_svc.EDIT_TOL_SEC
             config["routeOverrideUrl"] = f"/panel/count/{car.id}/route-override"
+            config["structureLocked"] = structure_locked
+            prep = _prep_controls(db, gps_db, acc, car, session, data)
+            config["prep"] = prep
             return render(
                 request, "panel/count_intercity_hybrid.html",
                 current_user=user, car=car, ref_day=ref_day, session=session,
                 counter_id=target_id,
                 panel_mode_label=panel_mode_label,
                 read_only=read_only,
+                structure_locked=structure_locked,
+                prep=prep,
                 routes_viewer_href=routes_viewer_href,
                 warnings=data.get("warnings") or [],
                 config_json=json.dumps(config, ensure_ascii=False),
@@ -354,12 +550,14 @@ async def car_comment_save(
 ):
     """Збереження коментаря про машину (рахувальник або менеджер у режимі перегляду)."""
     body = await request.json()
-    target_id = _target_counter_id(user, body.get("counter_id"))
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
 
     car = db.get(Car, car_id)
     if car is None:
         return JSONResponse({"ok": False, "error": "car_not_found"}, status_code=404)
-    if not svc.counter_has_car(db, target_id, car_id):
+    if not svc.counter_has_car(db, acc.target_id, car_id):
         return JSONResponse({"ok": False, "error": "access_denied"}, status_code=403)
 
     comment = (body.get("comment") or "").strip()
@@ -373,6 +571,7 @@ def count_routes_viewer(
     request: Request,
     day: str = "",
     type: str = "whole_day",
+    counter_id: int | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_panel_access),
 ):
@@ -383,9 +582,10 @@ def count_routes_viewer(
     car = db.get(Car, car_id)
     if car is None or not routes_viewer_service.is_enabled():
         return JSONResponse({"error": "not_available"}, status_code=404)
-    if not user.is_manager and not svc.counter_has_car(
-        db, int(user.id), car_id, schedule_type=_parse_panel_type(type)
-    ):
+    acc = _access(db, user, counter_id)
+    if acc is None or (not user.is_manager and not svc.counter_has_car(
+        db, acc.target_id, car_id, schedule_type=_parse_panel_type(type)
+    )):
         return JSONResponse({"error": "access_denied"}, status_code=403)
     ref_day = _parse_day(day)
     return RedirectResponse(
@@ -429,11 +629,16 @@ async def count_city_save(
     """
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
-    count_type = count_type_for_panel(body.get("panelType") or "whole_day")
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if _session_rule(acc, db.get(Car, car_id), session, panel_type) != RULE_EDIT:
+        return _denied_json()
 
     css.save_city_fields(
         db, session,
@@ -458,13 +663,19 @@ async def count_intercity_save(
     """
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
-    count_type = count_type_for_panel(body.get("panelType") or "whole_day")
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
 
     car = db.get(Car, car_id)
+    rule = _session_rule(acc, car, session, panel_type)
+    if rule not in (RULE_EDIT, RULE_COUNTS):
+        return _denied_json()
     max_people = car_svc.max_people_for_car(car)
 
     if hybrid_svc.is_hybrid(css.load_data(session)):
@@ -474,14 +685,7 @@ async def count_intercity_save(
                 {"ok": False, "error": "count_too_high", "max": max_people},
                 status_code=400,
             )
-        css.save_hybrid(
-            db, session,
-            counts=counts,
-            chronology=chronology,
-            dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
-            run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
-            add_time_sec=int(body.get("add_time_sec") or 0),
-        )
+        _save_hybrid_body(db, acc, rule, session, body)
         errors = hybrid_svc.validate_for_ready(css.load_data(session), max_people)
         if errors:
             return JSONResponse(
@@ -489,6 +693,8 @@ async def count_intercity_save(
                 status_code=400,
             )
         css.set_status(db, session, "ready")
+        if acc.is_prep:
+            prep_svc.mark_counted_by(db, session, user)
         summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
         return JSONResponse({"ok": True})
 
@@ -554,11 +760,16 @@ async def count_final_stop_save(
     """
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
-    count_type = count_type_for_panel(body.get("panelType") or "final_stops")
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    panel_type = _parse_panel_type(body.get("panelType") or "final_stops")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if _session_rule(acc, db.get(Car, car_id), session, panel_type) != RULE_EDIT:
+        return _denied_json()
 
     css.save_final_stop_fields(
         db, session,
@@ -595,16 +806,32 @@ def count_start(
     routes_db: Session = Depends(get_routes_db),
     user: User = Depends(require_panel_access),
 ):
-    """«Почати підрахунок»: створює сесію і синхронно збирає data."""
+    """«Почати підрахунок»: створює сесію і синхронно збирає data.
+
+    Підготовщик завжди збирає міжмісто (гібрид), навіть якщо авто дозволяє вибір типу.
+    """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
+    acc = _access(db, user, counter_id)
+    if acc is None:
+        return _deny_redirect(request, None, ref_day, type_qs)
+    target_id = acc.target_id
+    if acc.is_prep:
+        route_kind = "intercity"
 
     if car is None:
         flash(request, "Машину не знайдено", "error")
         return RedirectResponse("/panel/", status_code=HTTP_303_SEE_OTHER)
+
+    existing = css.get_session(
+        db, target_id, car_id, ref_day, count_type=count_type_for_panel(panel_type),
+    )
+    if _session_rule(acc, car, existing, panel_type, _parse_route_kind(route_kind)) not in (
+        RULE_EDIT, RULE_COUNTS,
+    ):
+        return _deny_redirect(request, acc, ref_day, type_qs)
 
     now_utc = datetime.now(timezone.utc)
     if not svc._is_day_countable(ref_day, car, now_utc):
@@ -618,7 +845,7 @@ def count_start(
         db, target_id, car_id, ref_day, schedule_type=panel_type,
     )
     try:
-        css.start_or_get(
+        session = css.start_or_get(
             db, gps_db, routes_db,
             counter_id=target_id, car=car, day=ref_day, flexible=flexible,
             route_kind=_parse_route_kind(route_kind),
@@ -628,15 +855,15 @@ def count_start(
         db.rollback()
         flash(request, f"Не вдалося підготувати дані: {exc}", "error")
         return RedirectResponse(
-            f"/panel/?day={ref_day.isoformat()}{type_qs}",
+            f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}",
             status_code=HTTP_303_SEE_OTHER,
         )
+    if acc.is_prep:
+        prep_svc.add_prep_time(db, session, user, 0)
 
     count_type = count_type_for_panel(panel_type)
     summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
-    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -655,12 +882,24 @@ def count_skip(
     """«Пропустити»: створює або оновлює сесію зі status=skipped."""
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
+    acc = _access(db, user, counter_id)
+    if acc is None:
+        return _deny_redirect(request, None, ref_day, type_qs)
+    target_id = acc.target_id
+    if acc.is_prep:
+        route_kind = "intercity"
+    existing = css.get_session(
+        db, target_id, car_id, ref_day, count_type=count_type_for_panel(panel_type),
+    ) if car else None
 
     if car is None:
         flash(request, "Машину не знайдено", "error")
+    elif _session_rule(acc, car, existing, panel_type, _parse_route_kind(route_kind)) not in (
+        RULE_EDIT, RULE_COUNTS,
+    ):
+        return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         now_utc = datetime.now(timezone.utc)
         if not svc._is_day_countable(ref_day, car, now_utc):
@@ -680,9 +919,7 @@ def count_skip(
             summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
             flash(request, "Підрахунок пропущено", "info")
 
-    url = f"/panel/?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -696,13 +933,17 @@ async def count_comment_update(
     """Нотатка рахувальника до сесії (будь-який статус): {day, comment, panelType?, counter_id?}."""
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
 
     panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if _session_rule(acc, db.get(Car, car_id), session, panel_type) == RULE_DENY:
+        return _denied_json()
 
     css.update_comment(db, session, body.get("comment"))
     summary_service.safe_sync_comment(db, session)
@@ -721,12 +962,16 @@ async def count_dismiss_warning(
     """Закриття системного повідомлення на сторінці підрахунку: {day, text, panelType?, counter_id?}."""
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
     panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if _session_rule(acc, db.get(Car, car_id), session, panel_type) == RULE_DENY:
+        return _denied_json()
     css.dismiss_warning(db, session, str(body.get("text") or ""))
     return JSONResponse({"ok": True})
 
@@ -748,15 +993,19 @@ async def count_route_override(
     """
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
     panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    car = db.get(Car, car_id)
+    if _session_rule(acc, car, session, panel_type) != RULE_EDIT:
+        return JSONResponse({"ok": False, "error": "not_editable"}, status_code=403)
     if session.status != "in_progress" or not hybrid_svc.is_hybrid(css.load_data(session)):
         return JSONResponse({"ok": False, "error": "not_editable"}, status_code=400)
-    car = db.get(Car, car_id)
     try:
         start_utc, end_utc = int(body.get("start_utc")), int(body.get("end_utc"))
         route_id = None if body.get("route_id") is None else int(body.get("route_id"))
@@ -768,14 +1017,7 @@ async def count_route_override(
     counts, chronology = body.get("counts"), body.get("chronology")
     if hybrid_svc.counts_exceed_max(counts, chronology, car_svc.max_people_for_car(car)):
         return JSONResponse({"ok": False, "error": "count_too_high"}, status_code=400)
-    css.save_hybrid(
-        db, session,
-        counts=counts,
-        chronology=chronology,
-        dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
-        run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
-        add_time_sec=int(body.get("add_time_sec") or 0),
-    )
+    _save_hybrid_body(db, acc, RULE_EDIT, session, body)
     try:
         session = css.set_route_override(
             db, gps_db, routes_db, session, car,
@@ -804,22 +1046,24 @@ def count_delete(
 ):
     """«Видалити запис»: прибирає сесію дня (для довільного розкладу — щоб обрати інший день)."""
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, counter_id)
+    if acc is None or acc.is_prep:
+        return _deny_redirect(request, acc, ref_day, type_qs)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
 
     if session is None:
         flash(request, "Сесію не знайдено", "error")
+    elif _session_rule(acc, db.get(Car, car_id), session, panel_type) != RULE_EDIT:
+        return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         css.delete_session(db, session)
         summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
         flash(request, "Запис видалено", "info")
 
-    url = f"/panel/?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -843,18 +1087,25 @@ def count_rebuild(
     """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
     count_type = count_type_for_panel(panel_type)
+    acc = _access(db, user, counter_id)
+    if acc is None:
+        return _deny_redirect(request, None, ref_day, type_qs)
+    target_id = acc.target_id
     session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type) if car else None
 
     if car is None or session is None:
         flash(request, "Сесію не знайдено", "error")
         return RedirectResponse(
-            f"/panel/?day={ref_day.isoformat()}{type_qs}",
+            f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}",
             status_code=HTTP_303_SEE_OTHER,
         )
+    if _session_rule(acc, car, session, panel_type) != RULE_EDIT:
+        return _deny_redirect(request, acc, ref_day, type_qs)
+    if acc.is_prep:
+        route_kind = "intercity"
 
     if panel_type == "final_stops":
         chosen_kind = None
@@ -890,15 +1141,15 @@ def count_rebuild(
         db.rollback()
         flash(request, f"Не вдалося перезібрати дані: {exc}", "error")
         return RedirectResponse(
-            f"/panel/?day={ref_day.isoformat()}{type_qs}",
+            f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}",
             status_code=HTTP_303_SEE_OTHER,
         )
+    if acc.is_prep:
+        prep_svc.add_prep_time(db, new_session, user, 0)
     summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
     flash(request, "Сесію перезібрано", "info")
 
-    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -915,22 +1166,29 @@ def count_reset(
     routes_db: Session = Depends(get_routes_db),
     user: User = Depends(require_panel_access),
 ):
-    """«Скинути підрахунок»: пересбор data зі збереженням введених чисел."""
+    """«Скинути підрахунок»: пересбор data зі збереженням введених чисел.
+
+    Менеджер так само підхоплює догружений трек і в розблокованому дні гібриду.
+    """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type) if car else None
+    acc = _access(db, user, counter_id)
+    if acc is None:
+        return _deny_redirect(request, None, ref_day, type_qs)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type) if car else None
 
     if car is None or session is None:
         flash(request, "Сесію не знайдено", "error")
+    elif _session_rule(acc, car, session, panel_type) != RULE_EDIT:
+        return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         try:
             css.reset_session(
                 db, gps_db, routes_db, session, car,
-                route_kind=_parse_route_kind(route_kind),
+                route_kind=None if acc.is_prep else _parse_route_kind(route_kind),
             )
             summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
             flash(request, "Дані підрахунку перезібрано", "info")
@@ -938,9 +1196,7 @@ def count_reset(
             db.rollback()
             flash(request, f"Не вдалося перезібрати дані: {exc}", "error")
 
-    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/count/{car_id}?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -956,20 +1212,22 @@ def count_ready(
 ):
     """Завершення підрахунку: status -> ready."""
     ref_day = _parse_day(day) or _today_local()
-    target_id = _target_counter_id(user, counter_id)
     panel_type = _parse_panel_type(type)
     type_qs = _panel_type_qs(panel_type)
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, counter_id)
+    if acc is None or acc.is_prep:
+        return _deny_redirect(request, acc, ref_day, type_qs)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         flash(request, "Сесію не знайдено", "error")
+    elif _session_rule(acc, db.get(Car, car_id), session, panel_type) != RULE_EDIT:
+        return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         css.set_status(db, session, "ready")
         summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
         flash(request, "Підрахунок завершено", "success")
-    url = f"/panel/?day={ref_day.isoformat()}{type_qs}"
-    if user.is_manager and counter_id:
-        url += f"&counter_id={target_id}"
+    url = f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}"
     return RedirectResponse(url, status_code=HTTP_303_SEE_OTHER)
 
 
@@ -987,11 +1245,16 @@ def count_route_check(
     JSON {day, counter_id?, panelType?, route_id, start_utc, end_utc}.
     """
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
-    count_type = count_type_for_panel(body.get("panelType") or "whole_day")
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    count_type = count_type_for_panel(panel_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if _session_rule(acc, db.get(Car, car_id), session, panel_type) == RULE_DENY:
+        return _denied_json()
     data = css.load_data(session)
     if not manual_svc.is_manual(data):
         return JSONResponse({"ok": False, "error": "not_manual"}, status_code=400)
@@ -1022,12 +1285,17 @@ async def count_save(
     """Автозбереження: JSON {day, counter_id?, total? | counts?, add_time_sec?}."""
     body = await request.json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
-    target_id = _target_counter_id(user, body.get("counter_id"))
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
     panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
     count_type = count_type_for_panel(panel_type)
-    session = css.get_session(db, target_id, car_id, ref_day, count_type=count_type)
+    session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type)
     if session is None:
         return JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    rule = _session_rule(acc, db.get(Car, car_id), session, panel_type)
+    if rule not in (RULE_EDIT, RULE_COUNTS):
+        return _denied_json()
 
     data = css.load_data(session)
     kind = (data or {}).get("kind")
@@ -1046,14 +1314,7 @@ async def count_save(
                 {"ok": False, "error": "count_too_high", "max": max_people},
                 status_code=400,
             )
-        css.save_hybrid(
-            db, session,
-            counts=counts,
-            chronology=chronology,
-            dismissals=body.get("dismissals") if isinstance(body.get("dismissals"), list) else None,
-            run_edits=body.get("run_edits") if isinstance(body.get("run_edits"), list) else None,
-            add_time_sec=int(body.get("add_time_sec") or 0),
-        )
+        _save_hybrid_body(db, acc, rule, session, body)
     elif kind == "intercity" and manual_svc.is_manual(data):
         car = db.get(Car, car_id)
         max_people = car_svc.max_people_for_car(car)
@@ -1100,4 +1361,86 @@ async def count_save(
     # активного підрахунку рядка немає, зайвих запитів не робимо.
     if session.status == "ready":
         summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
+    return JSONResponse({"ok": True})
+
+
+def _prep_session(db: Session, acc: _Access, car_id: int, body: dict):
+    """Сесія гібриду для «Розблокувати» / «Заблокувати»: (session, None) або (None, відповідь)."""
+    if acc.mode == MODE_SELF:
+        return None, _denied_json()
+    ref_day = _parse_day(body.get("day", "")) or _today_local()
+    panel_type = _parse_panel_type(body.get("panelType") or "whole_day")
+    session = css.get_session(
+        db, acc.target_id, car_id, ref_day, count_type=count_type_for_panel(panel_type),
+    )
+    if session is None:
+        return None, JSONResponse({"ok": False, "error": "session_not_found"}, status_code=404)
+    if not hybrid_svc.is_hybrid(css.load_data(session)) or session.status != "in_progress":
+        return None, JSONResponse({"ok": False, "error": "not_editable"}, status_code=400)
+    return session, None
+
+
+@router.post("/count/{car_id}/unlock")
+async def count_unlock(
+    car_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_panel_access),
+):
+    """«Розблокувати» (гібрид): зберігає розмітку з браузера і відкриває день рахувальнику.
+
+    JSON як у intercity-save. Кількості людей не перевіряються — їх вводитиме
+    рахувальник; розмітка має бути завершеною (validate_for_ready без відрізків).
+    -> {ok} | {ok: false, error: "invalid_structure", errors}.
+    """
+    body = await request.json()
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    session, error = _prep_session(db, acc, car_id, body)
+    if error is not None:
+        return error
+    if prep_svc.is_unlocked(session):
+        return JSONResponse({"ok": False, "error": "already_unlocked"}, status_code=400)
+
+    car = db.get(Car, car_id)
+    max_people = car_svc.max_people_for_car(car)
+    if hybrid_svc.counts_exceed_max(body.get("counts"), body.get("chronology"), max_people):
+        return JSONResponse(
+            {"ok": False, "error": "count_too_high", "max": max_people},
+            status_code=400,
+        )
+    _save_hybrid_body(db, acc, RULE_EDIT, session, body)
+    errors = prep_svc.structure_errors(css.load_data(session), max_people)
+    if errors:
+        return JSONResponse(
+            {"ok": False, "error": "invalid_structure", "errors": errors},
+            status_code=400,
+        )
+    prep_svc.unlock(db, session, user)
+    return JSONResponse({"ok": True})
+
+
+@router.post("/count/{car_id}/lock")
+async def count_lock(
+    car_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_panel_access),
+):
+    """«Заблокувати» розблокований день гібриду: {day, counter_id, panelType?}.
+
+    Лише поки рахувальник не змінив жодного числа. Після цього при відкритті
+    день знову звіряє трек і доступний підготовщику для правок.
+    """
+    body = await request.json()
+    acc = _access(db, user, body.get("counter_id"))
+    if acc is None:
+        return _denied_json()
+    session, error = _prep_session(db, acc, car_id, body)
+    if error is not None:
+        return error
+    if not prep_svc.can_relock(session):
+        return JSONResponse({"ok": False, "error": "cannot_relock"}, status_code=400)
+    prep_svc.lock(db, session)
     return JSONResponse({"ok": True})

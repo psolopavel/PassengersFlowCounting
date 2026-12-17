@@ -23,6 +23,13 @@ class CountingSession(Base):
     car_id = Column(BIGINT(unsigned=True), nullable=False)
     count_day = Column(Date, nullable=False)
     time_spent_sec = Column(INTEGER(unsigned=True), nullable=False, default=0)
+    # Підготовка гібриду підготовщиком (hybrid_prep_service).
+    prepared_by = Column(BIGINT(unsigned=True), nullable=True)
+    prep_time_sec = Column(INTEGER(unsigned=True), nullable=False, default=0)
+    unlocked_at = Column(DateTime, nullable=True)
+    count_started_at = Column(DateTime, nullable=True)
+    # Підготовщик, який сам дорахував день; NULL — порахував власник сесії.
+    counted_by = Column(BIGINT(unsigned=True), nullable=True)
     status = Column(
         ENUM("in_progress", "ready", "skipped"),
         nullable=False,

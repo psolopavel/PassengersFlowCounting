@@ -18,6 +18,7 @@ from sqlalchemy import cast, select, String
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Car, CountingSession, Schedule, Tracker, User
+from app.services import hybrid_prep_service as prep_svc
 from app.services.car_service import parse_schedule_to_local
 from app.services.counting_session_service import comment_from_data, count_type_for_panel
 from app.services.schedule_service import is_scheduled_on, normalize_type
@@ -43,6 +44,14 @@ SESSION_STATUS_LABELS = {
 }
 
 _DONE_STATUSES = frozenset({"ready", "skipped"})
+
+# Хто дивиться панель (get_panel_view):
+#   default — рахувальник сам за себе або менеджер за будь-кого;
+#   prep    — підготовщик за іншого рахувальника: лише гібрид;
+#   check   — рахувальник з count_after_check: гібрид лише після розблокування.
+VIEWER_DEFAULT = "default"
+VIEWER_PREP = "prep"
+VIEWER_CHECK = "check"
 
 
 # ── вспомогательные ──────────────────────────────────────────────────
@@ -394,9 +403,11 @@ def get_pending_days_summary(
     counter_id: int,
     schedule_type: str = "whole_day",
     lookback_days: int = 90,
+    only_hybrid: bool = False,
 ) -> list[dict]:
     """Дни с непідрахованими машинами (status != ready, доступ уже открыт).
 
+    only_hybrid — лише машини гібриду (панель підготовщика).
     Возвращает список {day, count, overdue}, от новых к старым.
     """
     now_utc = datetime.now(timezone.utc)
@@ -406,6 +417,8 @@ def get_pending_days_summary(
     schedule_type = normalize_type(schedule_type)
     count_type = count_type_for_panel(schedule_type)
     items = _load_scheduled_items(db, counter_id, schedule_type)
+    if only_hybrid:
+        items = [it for it in items if prep_svc.is_hybrid_car(it[1])]
     if not items:
         return []
 
@@ -493,9 +506,11 @@ def get_flexible_weeks_summary(
     counter_id: int,
     schedule_type: str = "whole_day",
     lookback_weeks: int = 12,
+    only_hybrid: bool = False,
 ) -> list[dict]:
     """Тижні з невиконаними «довільними» підрахунками (розклад «на розсуд»).
 
+    only_hybrid — лише машини гібриду (панель підготовщика).
     Повертає список {week_start, week_end, count, overdue, is_current, is_last},
     від нових тижнів до старих. count — скільки авто ще треба порахувати того тижня.
     """
@@ -512,6 +527,7 @@ def get_flexible_weeks_summary(
         (car, recurring)
         for (_s, car, recurring, _single, _exc) in items
         if recurring and recurring.get("mode") == "counter_choice"
+        and (not only_hybrid or prep_svc.is_hybrid_car(car))
     ]
     if not flex_items:
         return []
@@ -568,6 +584,27 @@ def _row_kind_fields(
     return _route_kind_row_fields(car, session)
 
 
+def _hybrid_row_fields(
+    car: Car,
+    session: CountingSession | None,
+    session_data: dict | None,
+    schedule_type: str,
+    kind: str | None,
+) -> dict:
+    """Стан підготовки гібриду для рядка (hybrid_prep_service)."""
+    if schedule_type == "final_stops":
+        hybrid = False
+    elif session_data and session_data.get("kind"):
+        hybrid = prep_svc.is_hybrid_data(session_data)
+    else:
+        hybrid = prep_svc.is_hybrid_car(car, kind)
+    return {
+        "hybrid": hybrid,
+        "unlocked": prep_svc.is_unlocked(session),
+        "count_started": prep_svc.count_started(session),
+    }
+
+
 # ── основная сборка ──────────────────────────────────────────────────
 
 def _make_external_done_row(
@@ -584,6 +621,10 @@ def _make_external_done_row(
     ext_session, who = external_done
     deadline = ref_day + timedelta(days=1)
     kind_fields = _row_kind_fields(car, ext_session, schedule_type)
+    ext_data = _parse_json(ext_session.data) if ext_session.data else None
+    hybrid_fields = _hybrid_row_fields(
+        car, None, ext_data, schedule_type, kind_fields["kind"],
+    )
     comment = (car.comment or "").strip() or None
     start_utc, end_utc = parse_car_schedule_utc(car.schedule)
     last_seen, last_seen_hint = _last_seen_fields(car, ls_map, ls_error, ls_found)
@@ -591,6 +632,7 @@ def _make_external_done_row(
     return {
         "car": car,
         **kind_fields,
+        **hybrid_fields,
         "count_day": ref_day,
         "deadline": deadline,
         "last_seen": last_seen,
@@ -697,10 +739,12 @@ def _make_row(
     session_data = _parse_json(session.data) if session and session.data else None
     is_flexible_session = bool(session_data and session_data.get("counter_choice"))
     can_delete = is_flexible_session and status in ("skipped", "ready")
+    hybrid_fields = _hybrid_row_fields(car, session, session_data, schedule_type, kind)
 
     return {
         "car": car,
         **kind_fields,
+        **hybrid_fields,
         "count_day": ref_day,
         "deadline": deadline,
         "last_seen": last_seen,
@@ -763,10 +807,12 @@ def _make_flexible_row(
     use_start_form = action == "start" and (
         schedule_type == "final_stops" or kind_fields["route_kind_chose"]
     )
+    hybrid_fields = _hybrid_row_fields(car, None, None, schedule_type, kind_fields["kind"])
 
     return {
         "car": car,
         **kind_fields,
+        **hybrid_fields,
         "count_day": None,
         "deadline": None,
         "last_seen": last_seen,
@@ -900,6 +946,57 @@ def _build_rows(
     return rows, flexible_rows
 
 
+def _apply_prep_view(row: dict) -> dict:
+    """Підготовщик за іншого рахувальника: лише підготовка дня гібриду."""
+    row["can_delete"] = False
+    row["can_recount"] = False
+    row["can_choose_kind"] = False
+    if row.get("counted_by_other") or not row["countable"]:
+        return row
+    status = row["status"]
+    if status == "ready":
+        row.update(action="view", button_label="Переглянути", can_skip=False, show_rebuild=False)
+        return row
+    if row["unlocked"]:
+        row.update(
+            status_label=prep_svc.state_label_for(row["unlocked"], row["count_started"]),
+            can_skip=False,
+            show_rebuild=False,
+            use_start_form=False,
+        )
+        if row["count_started"]:
+            row.update(action="view", button_label="Переглянути")
+        else:
+            row.update(action="continue", button_label="Відкрити")
+        return row
+    if status != "skipped":
+        row["status_label"] = prep_svc.LOCKED_LABEL
+    row["button_label"] = "Почати підготовку" if status is None else "Підготувати"
+    return row
+
+
+def _apply_check_view(row: dict) -> dict:
+    """Рахувальник з count_after_check: день гібриду відкривається після розблокування."""
+    row["can_delete"] = False
+    row["can_recount"] = False
+    row["show_rebuild"] = False
+    if row.get("counted_by_other") or not row["countable"] or row["status"] == "ready":
+        return row
+    if row["unlocked"]:
+        if row["status"] == "in_progress" and not row["count_started"]:
+            row["status_label"] = prep_svc.UNLOCKED_LABEL
+        return row
+    row.update(
+        action=None,
+        button_label="Очікує підготовки",
+        status_label=prep_svc.WAITING_LABEL,
+        can_skip=False,
+        use_start_form=False,
+        locked_hint="День гібриду ще готує підготовщик — підрахунок відкриється після розблокування",
+    )
+    return row
+
+
 def get_panel_view(
     db: Session,
     gps_db: Session,
@@ -907,6 +1004,7 @@ def get_panel_view(
     counter_id: int,
     ref_day: date,
     schedule_type: str = "whole_day",
+    viewer: str = VIEWER_DEFAULT,
 ) -> dict:
     now_utc = datetime.now(timezone.utc)
     today_local = local_today(now_utc)
@@ -920,6 +1018,12 @@ def get_panel_view(
         now_utc=now_utc,
         schedule_type=schedule_type,
     )
+    if viewer == VIEWER_PREP:
+        rows = [_apply_prep_view(r) for r in rows if r["hybrid"]]
+        flexible_rows = [_apply_prep_view(r) for r in flexible_rows if r["hybrid"]]
+    elif viewer == VIEWER_CHECK:
+        rows = [_apply_check_view(r) if r["hybrid"] else r for r in rows]
+        flexible_rows = [_apply_check_view(r) if r["hybrid"] else r for r in flexible_rows]
 
     pending_count = (
         sum(1 for r in rows if r["status"] not in _DONE_STATUSES)

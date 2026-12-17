@@ -60,6 +60,8 @@ def create(
     comment: str = Form(""),
     rating: str = Form(""),
     car_types: list[str] = Form([]),
+    count_after_check: bool = Form(False),
+    can_prepare_hybrid: bool = Form(False),
     photo: UploadFile | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_full_manager),
@@ -78,6 +80,8 @@ def create(
             comment=comment,
             rating=clamp_rating(parse_optional_int(rating)),
             car_types=car_types,
+            count_after_check=count_after_check,
+            can_prepare_hybrid=can_prepare_hybrid,
         )
     except svc.ServiceError as exc:
         flash(request, str(exc), "error")
@@ -119,6 +123,8 @@ def update(
     comment: str = Form(""),
     rating: str = Form(""),
     car_types: list[str] = Form([]),
+    count_after_check: bool = Form(False),
+    can_prepare_hybrid: bool = Form(False),
     photo: UploadFile | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_full_manager),
@@ -142,6 +148,8 @@ def update(
             comment=comment,
             rating=clamp_rating(parse_optional_int(rating)),
             car_types=car_types,
+            count_after_check=count_after_check,
+            can_prepare_hybrid=can_prepare_hybrid,
         )
     except svc.ServiceError as exc:
         flash(request, str(exc), "error")

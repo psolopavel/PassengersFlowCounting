@@ -262,7 +262,19 @@ function initRadioHint(name) {
     update();
 }
 
+/** Чекбокси з однаковим data-exclusive: увімкнення одного вимикає решту групи. */
+function initExclusiveChecks() {
+    const boxes = document.querySelectorAll("input[type=checkbox][data-exclusive]");
+    boxes.forEach((box) => box.addEventListener("change", () => {
+        if (!box.checked) return;
+        boxes.forEach((other) => {
+            if (other !== box && other.dataset.exclusive === box.dataset.exclusive) other.checked = false;
+        });
+    }));
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+    initExclusiveChecks();
     initStarRatings();
     initPhotoUploads();
     initCameraLists();

@@ -89,7 +89,11 @@
                         {% endif %}
                         {% endif %}
                     </td>
-                    <td>{{ c.name or '—' }}</td>
+                    <td>
+                        {{ c.name or '—' }}
+                        {% if c.is_hybrid_preparer %}<span class="pill" title="Готує дні гібриду для інших рахувальників">підготовщик</span>
+                        {% elif c.counts_after_check %}<span class="pill" title="Рахує гібрид лише після розблокування підготовщиком">після перевірки</span>{% endif %}
+                    </td>
                     <td>{{ c.email }}</td>
                     <td>{{ c.counter.age if c.counter and c.counter.age is not none else '—' }}</td>
                     <td>{{ gender_labels.get(c.counter.gender, '—') if c.counter else '—' }}</td>

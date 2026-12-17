@@ -11,6 +11,10 @@
   * «коли мав відбутися» = дедлайн = count_day + 1 день;
   * «коли відбувся» = updated_at (наближення, окремого поля немає);
   * над списком — зведення (ready / skipped / in_progress, сума часу, прострочено).
+
+Підготовка гібриду (hybrid_prep_service): день, який підготовщик дорахував сам
+(counted_by), зараховується йому, а не власнику сесії. Підготовлені для інших
+дні в рядки не входять — лише в зведення (prepared / prep_time_sec).
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Car, CountingSession, User
@@ -116,6 +120,18 @@ def _session_kind_label(session: CountingSession) -> str:
     return KIND_LABELS.get(_session_kind_key(session), session.kind or "—")
 
 
+def _credited_id(session: CountingSession) -> int | None:
+    """Кому зараховано підрахунок: підготовщику, якщо дорахував він, інакше власнику."""
+    return session.counted_by or session.counter_id
+
+
+def _session_time(session: CountingSession) -> int:
+    own = int(session.time_spent_sec or 0)
+    if session.counted_by is not None:
+        own += int(session.prep_time_sec or 0)
+    return own
+
+
 # ── основна вибірка ───────────────────────────────────────────────────
 
 def analyze(
@@ -144,7 +160,10 @@ def analyze(
         .order_by(CountingSession.count_day.desc(), CountingSession.id.desc())
     )
     if dimension == "counter":
-        stmt = stmt.where(CountingSession.counter_id == entity_id)
+        stmt = stmt.where(or_(
+            and_(CountingSession.counter_id == entity_id, CountingSession.counted_by.is_(None)),
+            CountingSession.counted_by == entity_id,
+        ))
     else:
         stmt = stmt.where(CountingSession.car_id == entity_id)
 
@@ -160,7 +179,7 @@ def analyze(
             ).scalars()
         } if related_ids else {}
     else:
-        related_ids = {s.counter_id for s in sessions if s.counter_id is not None}
+        related_ids = {_credited_id(s) for s in sessions if _credited_id(s) is not None}
         related = {
             u.id: u
             for u in db.execute(
@@ -176,6 +195,8 @@ def analyze(
         "in_progress": 0,
         "overdue": 0,
         "time_spent_sec": 0,
+        "prepared": 0,
+        "prep_time_sec": 0,
     }
 
     for s in sessions:
@@ -188,7 +209,7 @@ def analyze(
             "count_day": s.count_day,
             "deadline": deadline,
             "done_at": done_at,
-            "time_spent_sec": int(s.time_spent_sec or 0),
+            "time_spent_sec": _session_time(s),
             "status": s.status,
             "status_label": STATUS_LABELS.get(s.status, s.status),
             "kind": _session_kind_key(s),
@@ -206,7 +227,7 @@ def analyze(
                 "subtitle": car.imei if car else "",
                 "photo_url": None,
             }
-        elif s.counter_id is None:
+        elif _credited_id(s) is None:
             row["entity"] = {
                 "id": None,
                 "title": "Видалений рахувальник",
@@ -214,10 +235,11 @@ def analyze(
                 "photo_url": None,
             }
         else:
-            op = related.get(s.counter_id)
+            op_id = _credited_id(s)
+            op = related.get(op_id)
             row["entity"] = {
-                "id": s.counter_id,
-                "title": (op.name or op.email) if op else f"#{s.counter_id}",
+                "id": op_id,
+                "title": (op.name or op.email) if op else f"#{op_id}",
                 "subtitle": op.email if op else "",
                 "photo_url": op.photo_url if op else None,
             }
@@ -230,6 +252,18 @@ def analyze(
             summary[s.status] += 1
         if overdue:
             summary["overdue"] += 1
+
+    if dimension == "counter":
+        prepared = db.execute(
+            select(CountingSession.prep_time_sec).where(
+                CountingSession.count_day >= from_day,
+                CountingSession.count_day <= to_day,
+                CountingSession.prepared_by == entity_id,
+                CountingSession.counted_by.is_distinct_from(entity_id),
+            )
+        ).scalars().all()
+        summary["prepared"] = len(prepared)
+        summary["prep_time_sec"] = sum(int(sec or 0) for sec in prepared)
 
     return {"rows": rows, "summary": summary}
 

@@ -24,6 +24,8 @@ const cfg = JSON.parse(document.getElementById("ccConfig").textContent);
 const $ = (id) => document.getElementById(id);
 
 const readOnly = !!cfg.readOnly;
+// Розмітку (маршрути, ходки, відмітки) підготував підготовщик: лишається ввести кількість людей.
+const structureLocked = readOnly || !!cfg.structureLocked;
 const maxPeople = Number(cfg.maxPeopleCountInCar) || 100;
 const routeById = new Map();
 // Відв'язані від машини маршрути лишаються в каталозі лише заради наявних ходок.
@@ -1210,7 +1212,7 @@ function contextKey(ctx) {
 }
 
 function openComposer() {
-    if (readOnly) return;
+    if (structureLocked) return;
     if (!routes.length) {
         fail("До машини не прив'язано маршрутів.");
         return;
@@ -1622,7 +1624,7 @@ function cardEl(card, visible) {
         head.title = `Новий рейс з «${first.piece.segs[0].from_stop.name}»: `
             + "та сама дорога, розділена вручну";
     }
-    if (!readOnly) {
+    if (!structureLocked) {
         head.appendChild(routeEditSelect(block, first.segs, first.piece.start, cardSpan(card)));
     } else {
         const name = document.createElement("span");
@@ -1636,7 +1638,7 @@ function cardEl(card, visible) {
     meta.className = "cc-trip-meta";
     meta.textContent = `${done}/${allSegs.length}`;
     tail.appendChild(meta);
-    if (card.split && !readOnly) {
+    if (card.split && !structureLocked) {
         const merge = document.createElement("button");
         merge.type = "button";
         merge.className = "ch-merge-btn";
@@ -1665,7 +1667,7 @@ function cardEl(card, visible) {
             if (join && join.joined) {
                 el.appendChild(runNote("Продовження попередньої ходки — один рейс у звіті", "Розділити",
                     "Рахувати окремою ходкою", () => toggleBlockJoin(block)));
-            } else if (join && !readOnly) {
+            } else if (join && !structureLocked) {
                 const joinBtn = document.createElement("button");
                 joinBtn.type = "button";
                 joinBtn.className = "cm-end-on-track";
@@ -1687,7 +1689,7 @@ function cardEl(card, visible) {
             el.appendChild(segButton(item, seg.from_stop.name, seg.to_stop.name,
                 seg.period_start_utc, seg.period_end_utc, () => selectAuto(seg.seg_key)));
             const split = segSplit(seg, part.block, index);
-            if (!readOnly && isSelected(item) && split && !split.edit) {
+            if (!structureLocked && isSelected(item) && split && !split.edit) {
                 const row = document.createElement("div");
                 row.className = "cm-edit";
                 const btn = document.createElement("button");
@@ -1709,7 +1711,7 @@ function cardEl(card, visible) {
 function joinSeam(block) {
     const row = document.createElement("div");
     row.className = "ch-join-seam";
-    if (!readOnly) {
+    if (!structureLocked) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "ch-merge-btn";
@@ -1727,7 +1729,7 @@ function runNote(text, actionText, actionTitle, onAction) {
     const span = document.createElement("span");
     span.textContent = text;
     row.appendChild(span);
-    if (!readOnly) {
+    if (!structureLocked) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "cm-end-on-track cm-end-on-track-back";
@@ -1767,7 +1769,7 @@ function tripEl(trip, w) {
     // «0/0» у відкритої ходки без закритих відрізків нічого не рахує.
     // Назву маршруту показуємо завжди; у продовження з треку це список, як у авто-ходки.
     const showMeta = warn || closedSegs.length > 0;
-    if (!readOnly && trip.from_left) {
+    if (!structureLocked && trip.from_left) {
         head.appendChild(fromLeftRouteSelect(trip));
     } else {
         const name = document.createElement("span");
@@ -1782,7 +1784,7 @@ function tripEl(trip, w) {
         metaEl.textContent = meta;
         head.appendChild(metaEl);
     }
-    if (!readOnly) {
+    if (!structureLocked) {
         const tools = document.createElement("span");
         tools.className = "cm-trip-tools";
         const list = liveTripsIn(w);
@@ -1797,7 +1799,7 @@ function tripEl(trip, w) {
         if (tools.childElementCount) head.appendChild(tools);
     }
     if (head.childElementCount) el.appendChild(head);
-    if (!readOnly && trip.from_left) {
+    if (!structureLocked && trip.from_left) {
         const endBtn = document.createElement("button");
         endBtn.type = "button";
         endBtn.className = "cm-end-on-track";
@@ -1806,7 +1808,7 @@ function tripEl(trip, w) {
         endBtn.addEventListener("click", (e) => { e.stopPropagation(); endTripOnTrack(trip); });
         el.appendChild(endBtn);
     }
-    if (!readOnly && trip.route_chosen) {
+    if (!structureLocked && trip.route_chosen) {
         const row = document.createElement("div");
         row.className = "cm-edit";
         const label = "Початкова зупинка ходки";
@@ -1823,7 +1825,7 @@ function tripEl(trip, w) {
         const toLabel = seg.to ? labels[idx + 1] + (seg.to.virtual ? " (трек)" : "") : "…";
         el.appendChild(segButton(seg, labels[idx], toLabel, seg.from.utc, seg.to ? seg.to.utc : null,
             () => selectMark(trip.uid, seg.from.uid)));
-        const edit = isSelected(seg) && !readOnly ? markEditRow(trip, idx) : null;
+        const edit = isSelected(seg) && !structureLocked ? markEditRow(trip, idx) : null;
         if (edit) el.appendChild(edit);
     }
 
@@ -1838,7 +1840,7 @@ function tripEl(trip, w) {
             + `<span class="cc-seg-time">${clockHm(last.utc)}</span>`;
         end.addEventListener("click", () => selectMark(trip.uid, last.uid));
         el.appendChild(end);
-        const edit = active && !readOnly ? markEditRow(trip, lastIdx) : null;
+        const edit = active && !structureLocked ? markEditRow(trip, lastIdx) : null;
         if (edit) el.appendChild(edit);
     }
     return el;
@@ -1851,7 +1853,7 @@ function dismissalNote(snap) {
     const name = snap.route_name || routeName(snap.route_id);
     text.textContent = `«${name}» прибрано — ділянка до наступного треку`;
     row.appendChild(text);
-    if (!readOnly) {
+    if (!structureLocked) {
         const back = document.createElement("button");
         back.type = "button";
         back.className = "cm-end-on-track cm-end-on-track-back";
@@ -1869,7 +1871,7 @@ function endedNote(trip) {
     const text = document.createElement("span");
     text.textContent = `«${routeName(trip.route_id, trip.route_name)}» закінчився на треку`;
     row.appendChild(text);
-    if (!readOnly) {
+    if (!structureLocked) {
         const back = document.createElement("button");
         back.type = "button";
         back.className = "cm-end-on-track cm-end-on-track-back";
@@ -1895,7 +1897,7 @@ function windowEl(w) {
     head.addEventListener("click", () => selectWindow(w.uid));
     el.appendChild(head);
 
-    if (!readOnly && bridgeBefore(w)) {
+    if (!structureLocked && bridgeBefore(w)) {
         const joinBtn = document.createElement("button");
         joinBtn.type = "button";
         joinBtn.className = "cm-end-on-track";
@@ -2047,20 +2049,22 @@ function payloadBase(pendingSec) {
     };
 }
 
+function dayPayload(pendingSec) {
+    return {
+        ...payloadBase(pendingSec),
+        counts: countsPayload(),
+        chronology: chronologyPayload(),
+        dismissals: dismissalsPayload(),
+        run_edits: runEdits.map((e) => ({ ...e })),
+    };
+}
+
 const player = new MultiCamPlayer({
     cameras: cfg.cameras,
     autosaveUrl: cfg.autosaveUrl,
     sourcePriority: cfg.sourcePriority,
     drawOverlay,
-    buildPayload(pendingSec) {
-        return {
-            ...payloadBase(pendingSec),
-            counts: countsPayload(),
-            chronology: chronologyPayload(),
-            dismissals: dismissalsPayload(),
-            run_edits: runEdits.map((e) => ({ ...e })),
-        };
-    },
+    buildPayload: dayPayload,
 });
 
 function selectError(err) {
@@ -2095,13 +2099,7 @@ async function save() {
         const resp = await fetch(cfg.saveUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                ...payloadBase(player.takePendingTimeSec()),
-                counts: countsPayload(),
-                chronology: chronologyPayload(),
-                dismissals: dismissalsPayload(),
-                run_edits: runEdits.map((e) => ({ ...e })),
-            }),
+            body: JSON.stringify(dayPayload(player.takePendingTimeSec())),
         });
         const j = await resp.json();
         if (!resp.ok || !j.ok) {
@@ -2122,6 +2120,59 @@ async function save() {
     } catch (e) {
         $("ccSaveState").textContent = "Не збережено: " + (e.message || e);
         $("ccSave").disabled = false;
+    }
+}
+
+/** «Розблокувати»: зберегти розмітку і відкрити день рахувальнику — кількість людей введе він. */
+async function unlock() {
+    const prep = cfg.prep || {};
+    if (prep.trackerWarning && !window.confirm(`${prep.trackerWarning}\n\nВсе одно розблокувати?`)) return;
+    syncCountInput();
+    $("ccUnlock").disabled = true;
+    $("ccSaveState").textContent = "Розблокування…";
+    try {
+        await player.flushAutosave(false);
+        const resp = await fetch(prep.unlockUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(dayPayload(player.takePendingTimeSec())),
+        });
+        const j = await resp.json();
+        if (!resp.ok || !j.ok) {
+            if (j.error === "invalid_structure" && (j.errors || []).length) {
+                selectError(j.errors[0]);
+                const more = j.errors.length > 1 ? ` (ще помилок: ${j.errors.length - 1})` : "";
+                throw new Error(j.errors[0].message + more);
+            }
+            if (j.error === "count_too_high") throw new Error(`більше людей, ніж максимум (${j.max}).`);
+            throw new Error(j.error || resp.status);
+        }
+        $("ccSaveState").textContent = "Розблоковано ✓";
+        window.location.reload();
+    } catch (e) {
+        $("ccSaveState").textContent = "Не розблоковано: " + (e.message || e);
+        $("ccUnlock").disabled = false;
+    }
+}
+
+/** «Заблокувати»: повернути день на підготовку, поки рахувальник не почав рахувати. */
+async function relock() {
+    if (!window.confirm("Повернути день на підготовку? Рахувальник не відкриє його, доки ви знову не розблокуєте.")) return;
+    $("ccLock").disabled = true;
+    try {
+        const resp = await fetch(cfg.prep.lockUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payloadBase(0)),
+        });
+        const j = await resp.json();
+        if (!resp.ok || !j.ok) {
+            throw new Error(j.error === "cannot_relock" ? "рахувальник уже почав підрахунок" : (j.error || resp.status));
+        }
+        window.location.reload();
+    } catch (e) {
+        $("ccSaveState").textContent = "Не заблоковано: " + (e.message || e);
+        $("ccLock").disabled = false;
     }
 }
 
@@ -2164,14 +2215,16 @@ function bindEditor() {
     });
     input.addEventListener("blur", () => { externalDigitEntry = false; });
 
-    if (!readOnly) {
+    if (!structureLocked) {
         $("cmAdd")?.addEventListener("click", (e) => {
             e.currentTarget.blur();
             if (composer) closeComposer();
             else openComposer();
         });
-        $("ccSave").addEventListener("click", save);
     }
+    if (!readOnly) $("ccSave").addEventListener("click", save);
+    $("ccUnlock")?.addEventListener("click", unlock);
+    $("ccLock")?.addEventListener("click", relock);
 
     window.addEventListener("keydown", (e) => {
         if (e.key === "Shift") {
@@ -2182,7 +2235,7 @@ function bindEditor() {
         if (e.metaKey || e.altKey || e.isComposing) return;
         if (!hotkeysAllowed()) return;
 
-        if (!readOnly && !e.ctrlKey && isPlusKey(e)) {
+        if (!structureLocked && !e.ctrlKey && isPlusKey(e)) {
             e.preventDefault();
             if (!e.repeat) openComposer();
             return;
@@ -2230,5 +2283,5 @@ render();
         applyWindow();
         render();
     }
-    if (!readOnly) setInterval(tickComposer, TICK_MS);
+    if (!structureLocked) setInterval(tickComposer, TICK_MS);
 })();

@@ -52,6 +52,14 @@ def _clean_car_types(values: list[str]) -> set[str]:
     return {v for v in values if v in CAR_TYPES}
 
 
+def _check_hybrid_flags(can_prepare_hybrid: bool, count_after_check: bool) -> None:
+    # Підготовщик не перевіряє сам себе: його гібрид ніхто не розблоковує.
+    if can_prepare_hybrid and count_after_check:
+        raise ServiceError(
+            "Підготовщик гібриду не може рахувати «лише після перевірки» — оберіть щось одне"
+        )
+
+
 def create_counter(
     db: Session,
     *,
@@ -66,6 +74,8 @@ def create_counter(
     comment: str | None,
     rating: int | None,
     car_types: list[str],
+    count_after_check: bool = False,
+    can_prepare_hybrid: bool = False,
 ) -> User:
     name = name.strip()
     email = email.strip().lower()
@@ -77,6 +87,7 @@ def create_counter(
         raise ServiceError("Вкажіть пароль")
     if _email_taken(db, email):
         raise ServiceError("Користувач з такою поштою вже існує")
+    _check_hybrid_flags(can_prepare_hybrid, count_after_check)
 
     user = User(
         name=name,
@@ -94,6 +105,8 @@ def create_counter(
         comment=comment or None,
         rating=rating,
         car_types=_clean_car_types(car_types),
+        count_after_check=count_after_check,
+        can_prepare_hybrid=can_prepare_hybrid,
     )
     db.add(user)
     db.commit()
@@ -116,6 +129,8 @@ def update_counter(
     comment: str | None,
     rating: int | None,
     car_types: list[str],
+    count_after_check: bool = False,
+    can_prepare_hybrid: bool = False,
 ) -> User:
     name = name.strip()
     email = email.strip().lower()
@@ -125,6 +140,7 @@ def update_counter(
         raise ServiceError("Вкажіть пошту")
     if _email_taken(db, email, exclude_id=user.id):
         raise ServiceError("Інший користувач вже використовує цю пошту")
+    _check_hybrid_flags(can_prepare_hybrid, count_after_check)
 
     user.name = name
     user.email = email
@@ -143,6 +159,8 @@ def update_counter(
     counter.comment = comment or None
     counter.rating = rating
     counter.car_types = _clean_car_types(car_types)
+    counter.count_after_check = count_after_check
+    counter.can_prepare_hybrid = can_prepare_hybrid
 
     db.commit()
     db.refresh(user)

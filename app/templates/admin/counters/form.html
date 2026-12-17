@@ -84,6 +84,23 @@
         </div>
 
         <div class="field full">
+            <label>Гібрид</label>
+            <div class="checks">
+                <label class="check" title="Може переключатися між рахувальниками «лише після перевірки», готувати їм дні гібриду та розблоковувати їх для підрахунку">
+                    <input type="checkbox" name="can_prepare_hybrid" value="true" data-exclusive="hybrid-role"
+                        {% if cnt and cnt.can_prepare_hybrid %}checked{% endif %}>
+                    Підготовщик гібриду
+                </label>
+                <label class="check" title="Дні гібриду відкриваються для підрахунку лише після того, як їх підготує й розблокує підготовщик">
+                    <input type="checkbox" name="count_after_check" value="true" data-exclusive="hybrid-role"
+                        {% if cnt and cnt.count_after_check %}checked{% endif %}>
+                    Рахує гібрид лише після перевірки
+                </label>
+            </div>
+            <span class="hint">Підготовщик не може рахувати «лише після перевірки» — можна обрати лише одне.</span>
+        </div>
+
+        <div class="field full">
             <label>Фото</label>
             <div class="photo-upload" data-preview>
                 <input type="file" id="photo" name="photo" accept="image/*" hidden>

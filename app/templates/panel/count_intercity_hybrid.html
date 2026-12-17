@@ -12,18 +12,18 @@
                 <span>Відрізки і ділянки</span>
                 <span class="cc-sidebar-progress" id="ccSegProgress"></span>
             </div>
-            {% if not read_only %}
+            {% if not structure_locked %}
             <button type="button" class="cm-add-btn" id="cmAdd"
                 title="Відмітка на поточному часі відео в ділянці без треку: початок маршруту, зупинка або кінець (клавіша +)">+</button>
             {% endif %}
         </div>
-        {% if not read_only %}
+        {% if not structure_locked %}
         <div class="cm-composer" id="cmComposer" hidden></div>
         {% endif %}
         <div class="cc-sidebar-body" id="ccSidebarBody"></div>
         {% if not read_only %}
         <div class="cm-hint">
-            <span><kbd>+</kbd> відмітка в ділянці без треку</span>
+            {% if not structure_locked %}<span><kbd>+</kbd> відмітка в ділянці без треку</span>{% endif %}
             <span><kbd>0–9</kbd> кількість людей на вибраному відрізку</span>
             <span><kbd>Enter</kbd> / <kbd>Shift</kbd> наступний / попередній відрізок</span>
         </div>
@@ -36,7 +36,10 @@
                 <span class="cc-kind">Міжмісто · гібрид</span>
                 <span class="cc-name">{{ car.name or car.imei }}</span>
                 <span class="cc-day">{{ ref_day.strftime('%d.%m.%Y') }}</span>
-                {% if read_only %}<span class="cc-readonly-badge" title="Зміни не зберігаються">Режим перегляду</span>{% endif %}
+                {% if read_only %}<span class="cc-readonly-badge" title="Зміни не зберігаються">Режим перегляду</span>
+                {% elif structure_locked %}<span class="cc-readonly-badge"
+                    title="Маршрути, ходки й зупинки підготував підготовщик — вводьте лише кількість людей">Розмітку підготовлено</span>{% endif %}
+                {% if prep %}<span class="cc-readonly-badge" id="ccPrepState">{{ prep.stateLabel }}</span>{% endif %}
             </div>
             <div class="cc-tools">
                 {% if routes_viewer_href %}
@@ -109,6 +112,15 @@
             <div class="cc-footer-actions">
                 {% if not read_only %}
                 <button type="button" class="btn btn-primary" id="ccSave">Зберегти</button>
+                {% endif %}
+                {% if prep and not prep.unlocked and not read_only %}
+                <button type="button" class="btn" id="ccUnlock"
+                    title="Зберегти розмітку й відкрити день рахувальнику: він введе лише кількість людей">Розблокувати</button>
+                {% elif prep and prep.canRelock %}
+                <button type="button" class="btn" id="ccLock"
+                    title="Повернути день на підготовку: рахувальник ще не почав рахувати">Заблокувати</button>
+                {% elif prep and prep.countStarted %}
+                <span class="muted">Рахувальник уже почав підрахунок — розмітку не змінити</span>
                 {% endif %}
                 <span id="ccSaveState" class="muted"></span>
             </div>

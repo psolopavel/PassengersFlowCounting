@@ -64,6 +64,16 @@ class User(Base):
         """full-менеджер может изменять данные, view — только смотреть."""
         return self.role == "manager" and self.manager_access == "full"
 
+    @property
+    def is_hybrid_preparer(self) -> bool:
+        """Підготовщик: готує гібрид за інших рахувальників."""
+        return self.is_counter and bool(self.counter and self.counter.can_prepare_hybrid)
+
+    @property
+    def counts_after_check(self) -> bool:
+        """Гібрид рахує лише після розблокування підготовщиком."""
+        return self.is_counter and bool(self.counter and self.counter.count_after_check)
+
 
 class Counter(Base):
     __tablename__ = "counters"
@@ -82,5 +92,7 @@ class Counter(Base):
     comment = Column(Text, nullable=True)
     rating = Column(TINYINT(unsigned=True), nullable=True)  # 1..5, видно только менеджерам
     car_types = Column(SET("city", "intercity"), nullable=False, default="")
+    count_after_check = Column(Boolean, nullable=False, default=False)
+    can_prepare_hybrid = Column(Boolean, nullable=False, default=False)
 
     user = relationship("User", back_populates="counter")

@@ -1,0 +1,11 @@
+{% if car and (car.comment or '')|trim %}
+<div class="cc-car-note" id="ccCarNote" data-car-id="{{ car.id }}">
+    <p class="cc-car-note-text">{{ car.comment|trim }}</p>
+    <button type="button" class="cc-car-note-toggle" id="ccCarNoteToggle"
+        title="Сховати коментар" aria-pressed="false" aria-label="Сховати коментар">
+        <img src="/static/images/eye.svg" alt=""
+            data-eye-open="/static/images/eye.svg"
+            data-eye-closed="/static/images/closed_eye.svg">
+    </button>
+</div>
+{% endif %}

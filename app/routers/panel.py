@@ -130,6 +130,22 @@ def _session_rule(
     return RULE_DENY
 
 
+def _can_rebuild(acc: _Access, rule: str) -> bool:
+    """Пересбор дня («Перерахувати» з треку, «Перезібрати»).
+
+    Підготовщику — у будь-якому дні гібриду, зокрема розблокованому й завершеному
+    (для нього там RULE_VIEW). Рахувальнику з RULE_COUNTS — ні: розмітка зафіксована.
+    """
+    return rule == RULE_EDIT or (acc.is_prep and rule == RULE_VIEW)
+
+
+def _can_skip(acc: _Access, rule: str, session) -> bool:
+    """«Пропустити». Підготовщику — і в розблокованому дні гібриду, поки той не завершено."""
+    if rule in (RULE_EDIT, RULE_COUNTS):
+        return True
+    return acc.is_prep and rule == RULE_VIEW and session is not None and session.status == "in_progress"
+
+
 def _deny_message(acc: _Access | None) -> str:
     if acc is not None and acc.is_prep:
         return "Підготовщику доступні лише дні гібриду, які ще не розблоковано"
@@ -210,13 +226,16 @@ def cars_view(
     request: Request,
     day: str = "",
     type: str = "whole_day",
-    counter_id: int | None = None,
+    # str, не int: «Мій розклад» раніше слав counter_id= (порожній рядок) і FastAPI
+    # відповідав 422 ще до відкриття власного розкладу.
+    counter_id: str | None = None,
     db: Session = Depends(get_db),
     gps_db: Session = Depends(get_gps_db),
     user: User = Depends(require_panel_access),
 ):
     today_local = _today_local()
     ref_day = _parse_day(day) or today_local
+    counter_id = _parse_counter_id(counter_id)
 
     counters: list[User] = []
     viewer = svc.VIEWER_DEFAULT
@@ -273,6 +292,8 @@ def cars_view(
         )
 
     selected = user if target_id == int(user.id) else db.get(User, target_id)
+    if user.is_manager and selected is not None and selected.counts_after_check:
+        viewer = svc.VIEWER_MANAGER_CHECK
     pending_days = svc.get_pending_days_summary(
         db, counter_id=target_id, schedule_type=panel_type, only_hybrid=prep_view,
     )
@@ -695,6 +716,8 @@ async def count_intercity_save(
         css.set_status(db, session, "ready")
         if acc.is_prep:
             prep_svc.mark_counted_by(db, session, user)
+        elif acc.mode == MODE_SELF and session.counted_by is not None:
+            prep_svc.mark_counted_by(db, session, None)
         summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
         return JSONResponse({"ok": True})
 
@@ -879,7 +902,11 @@ def count_skip(
     db: Session = Depends(get_db),
     user: User = Depends(require_panel_access),
 ):
-    """«Пропустити»: створює або оновлює сесію зі status=skipped."""
+    """«Пропустити»: створює або оновлює сесію зі status=skipped.
+
+    Підготовщик може пропустити й розблокований день гібриду (рахувальник уже
+    рахує); пропущений ним день повертається йому — продовжити можна «Підготувати».
+    """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
     panel_type = _parse_panel_type(type)
@@ -896,9 +923,7 @@ def count_skip(
 
     if car is None:
         flash(request, "Машину не знайдено", "error")
-    elif _session_rule(acc, car, existing, panel_type, _parse_route_kind(route_kind)) not in (
-        RULE_EDIT, RULE_COUNTS,
-    ):
+    elif not _can_skip(acc, _session_rule(acc, car, existing, panel_type, _parse_route_kind(route_kind)), existing):
         return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         now_utc = datetime.now(timezone.utc)
@@ -908,13 +933,16 @@ def count_skip(
             flexible = svc.is_flexible_pick(
                 db, target_id, car_id, ref_day, schedule_type=panel_type,
             )
-            css.skip_session(
+            skipped = css.skip_session(
                 db, counter_id=target_id, car_id=car_id, day=ref_day,
                 car=car, flexible=flexible,
                 route_kind=_parse_route_kind(route_kind),
                 comment=comment.strip() or None,
                 panel_type=panel_type,
             )
+            if acc.is_prep:
+                prep_svc.return_to_prep(db, skipped)
+                prep_svc.add_prep_time(db, skipped, user, 0)
             count_type = count_type_for_panel(panel_type)
             summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
             flash(request, "Підрахунок пропущено", "info")
@@ -1102,7 +1130,7 @@ def count_rebuild(
             f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}",
             status_code=HTTP_303_SEE_OTHER,
         )
-    if _session_rule(acc, car, session, panel_type) != RULE_EDIT:
+    if not _can_rebuild(acc, _session_rule(acc, car, session, panel_type)):
         return _deny_redirect(request, acc, ref_day, type_qs)
     if acc.is_prep:
         route_kind = "intercity"
@@ -1166,9 +1194,11 @@ def count_reset(
     routes_db: Session = Depends(get_routes_db),
     user: User = Depends(require_panel_access),
 ):
-    """«Скинути підрахунок»: пересбор data зі збереженням введених чисел.
+    """«Перерахувати»: пересбор data зі збереженням введених чисел.
 
     Менеджер так само підхоплює догружений трек і в розблокованому дні гібриду.
+    Підготовщик після пересбору отримує день назад на розмітку (не розблоковано).
+    Рахувальник з RULE_COUNTS лише знову відкриває завершений день — без пересбору.
     """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
@@ -1180,9 +1210,15 @@ def count_reset(
         return _deny_redirect(request, None, ref_day, type_qs)
     session = css.get_session(db, acc.target_id, car_id, ref_day, count_type=count_type) if car else None
 
+    rule = _session_rule(acc, car, session, panel_type) if session is not None else RULE_DENY
     if car is None or session is None:
         flash(request, "Сесію не знайдено", "error")
-    elif _session_rule(acc, car, session, panel_type) != RULE_EDIT:
+    elif rule == RULE_COUNTS:
+        if session.status == "ready":
+            css.set_status(db, session, "in_progress")
+            summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
+            flash(request, "Підрахунок знову відкрито — можна виправити кількість людей", "info")
+    elif not _can_rebuild(acc, rule):
         return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         try:
@@ -1190,6 +1226,9 @@ def count_reset(
                 db, gps_db, routes_db, session, car,
                 route_kind=None if acc.is_prep else _parse_route_kind(route_kind),
             )
+            if acc.is_prep:
+                prep_svc.return_to_prep(db, session)
+                prep_svc.add_prep_time(db, session, user, 0)
             summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
             flash(request, "Дані підрахунку перезібрано", "info")
         except Exception as exc:  # noqa: BLE001

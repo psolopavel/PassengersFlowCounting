@@ -655,7 +655,7 @@ a {
     gap: 0.6rem;
 }
 
-.cc-notice-item + .cc-notice-item {
+.cc-notice-item+.cc-notice-item {
     margin-top: 0.4rem;
 }
 
@@ -1147,6 +1147,67 @@ button.session-comment-trigger.has-comment::after {
     border-radius: 12px;
     overflow: hidden;
     min-height: 320px;
+}
+
+/* Коментар машини поверх відео: місця в салоні та інші примітки. */
+.cc-car-note {
+    position: absolute;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    right: 3%;
+    gap: 8px;
+    top: 2%;
+    max-width: min(560px, calc(100% - 24px));
+    padding: 5px 9px;
+    background: #166534;
+    color: #f0fdf4;
+    border: 1px solid #22c55e;
+    border-radius: 10px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.cc-car-note-text {
+    margin: 0;
+    font-size: 0.92rem;
+    line-height: 1.35;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 7.5em;
+    overflow: auto;
+}
+
+.cc-car-note-toggle {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.16);
+    cursor: pointer;
+    line-height: 0;
+}
+
+.cc-car-note-toggle:hover {
+    background: rgba(255, 255, 255, 0.28);
+}
+
+.cc-car-note-toggle img {
+    width: 18px;
+    height: 18px;
+    filter: brightness(0) invert(1);
+}
+
+.cc-car-note.is-hidden {
+    padding: 4px;
+}
+
+.cc-car-note.is-hidden .cc-car-note-text {
+    display: none;
 }
 
 .cc-overlay {

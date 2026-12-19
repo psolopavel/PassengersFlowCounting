@@ -228,13 +228,20 @@ function initRouteKindToggle() {
             const chosen = input ? input.value : currentKind;
             const kindChanged = input && chosen !== currentKind;
             let msg;
-            if (kindChanged) {
+            if (form.dataset.reopenOnly) {
+                msg = `Відкрити підрахунок ${name} для редагування?\n\n` +
+                    `Розмітка не зміниться — можна виправити кількість людей ` +
+                    `і зберегти день знову.`;
+            } else if (kindChanged) {
                 msg = `Перерахувати ${name} з новим типом маршруту?\n\n` +
                     `Дані буде зібрано заново, введені числа НЕ збережуться ` +
                     `(тип підрахунку змінюється).`;
             } else {
                 msg = `Перерахувати ${name}?\n\nДані буде перезібрано, ` +
                     `введені числа збережуться там, де відрізок не змінився.`;
+            }
+            if (form.dataset.prepNote) {
+                msg += `\n\nДень повернеться вам на підготовку — його треба буде знову розблокувати.`;
             }
             if (!window.confirm(msg)) {
                 e.preventDefault();
@@ -514,6 +521,29 @@ function initActionMenus() {
     });
 }
 
+// ---------- Коментар машини поверх відео ----------
+function initCarNote() {
+    const note = document.getElementById("ccCarNote");
+    const btn = document.getElementById("ccCarNoteToggle");
+    if (!note || !btn) return;
+    const img = btn.querySelector("img");
+    const openSrc = img ? img.dataset.eyeOpen : "";
+    const closedSrc = img ? img.dataset.eyeClosed : "";
+
+    const apply = (hidden) => {
+        note.classList.toggle("is-hidden", hidden);
+        const label = hidden ? "Показати коментар" : "Сховати коментар";
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        btn.setAttribute("aria-pressed", hidden ? "true" : "false");
+        if (img) img.src = hidden ? closedSrc : openSrc;
+    };
+
+    btn.addEventListener("click", () => {
+        apply(!note.classList.contains("is-hidden"));
+    });
+}
+
 // ---------- Оновлення списку машин ----------
 function initReload() {
     const btn = document.getElementById("panelReload");
@@ -535,4 +565,5 @@ document.addEventListener("DOMContentLoaded", () => {
     initSkipModal();
     initRouteKindToggle();
     initReload();
+    initCarNote();
 });

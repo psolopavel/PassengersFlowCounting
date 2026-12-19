@@ -15,6 +15,11 @@
   * count_started_at    — рахувальник уже змінив числа: заблокувати день
     назад підготовщик більше не може.
 
+«Перерахувати» на розблокованому дні:
+  * рахувальник — завершений день знову в роботі, розмітка не змінюється;
+  * підготовщик — пересбор з треку зі збереженням чисел, день повертається
+    йому (не розблоковано). «Перезібрати» — нова сесія з нуля.
+
 Час підготовщика йде в prep_time_sec, а не в time_spent_sec власника сесії.
 """
 
@@ -127,8 +132,21 @@ def lock(db: Session, session: CountingSession) -> None:
     db.commit()
 
 
-def mark_counted_by(db: Session, session: CountingSession, user: User) -> None:
-    session.counted_by = int(user.id)
+def return_to_prep(db: Session, session: CountingSession) -> None:
+    """Після «Перерахувати» підготовщиком: день знову в нього на розмітці.
+
+    Введені числа лишаються в data; після нового розблокування рахувальник
+    продовжить з ними.
+    """
+    session.unlocked_at = None
+    session.count_started_at = None
+    session.counted_by = None
+    db.commit()
+
+
+def mark_counted_by(db: Session, session: CountingSession, user: User | None) -> None:
+    """user=None — день дорахував сам власник сесії."""
+    session.counted_by = int(user.id) if user is not None else None
     db.commit()
 
 

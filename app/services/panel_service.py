@@ -48,10 +48,13 @@ _DONE_STATUSES = frozenset({"ready", "skipped"})
 # Хто дивиться панель (get_panel_view):
 #   default — рахувальник сам за себе або менеджер за будь-кого;
 #   prep    — підготовщик за іншого рахувальника: лише гібрид;
-#   check   — рахувальник з count_after_check: гібрид лише після розблокування.
+#   check   — рахувальник з count_after_check: гібрид лише після розблокування;
+#   manager_check — менеджер за рахувальника з count_after_check: усі дії як
+#             у default, але гібрид підписаний як у підготовщика.
 VIEWER_DEFAULT = "default"
 VIEWER_PREP = "prep"
 VIEWER_CHECK = "check"
+VIEWER_MANAGER_CHECK = "manager_check"
 
 
 # ── вспомогательные ──────────────────────────────────────────────────
@@ -947,22 +950,28 @@ def _build_rows(
 
 
 def _apply_prep_view(row: dict) -> dict:
-    """Підготовщик за іншого рахувальника: лише підготовка дня гібриду."""
+    """Підготовщик за іншого рахувальника: лише дні гібриду.
+
+    «Перерахувати» / «Перезібрати» — як у менеджера; день після цього
+    повертається підготовщику (не розблоковано).
+    """
     row["can_delete"] = False
-    row["can_recount"] = False
     row["can_choose_kind"] = False
+    row["prep_note"] = True
     if row.get("counted_by_other") or not row["countable"]:
         return row
     status = row["status"]
     if status == "ready":
-        row.update(action="view", button_label="Переглянути", can_skip=False, show_rebuild=False)
+        row.update(action="view", button_label="Переглянути", can_skip=False)
         return row
     if row["unlocked"]:
+        row.update(can_recount=True, use_start_form=False)
+        if status == "skipped":
+            row.update(action="view", button_label="Переглянути", can_skip=False)
+            return row
         row.update(
             status_label=prep_svc.state_label_for(row["unlocked"], row["count_started"]),
-            can_skip=False,
-            show_rebuild=False,
-            use_start_form=False,
+            can_skip=True,
         )
         if row["count_started"]:
             row.update(action="view", button_label="Переглянути")
@@ -975,16 +984,44 @@ def _apply_prep_view(row: dict) -> dict:
     return row
 
 
+def _apply_manager_check_labels(row: dict) -> dict:
+    """Менеджер за рахувальника з count_after_check: лише підписи, дії не обмежуються."""
+    if row.get("counted_by_other") or not row["countable"] or row["status"] == "ready":
+        return row
+    if row["unlocked"]:
+        if row["status"] == "in_progress":
+            row["status_label"] = prep_svc.state_label_for(row["unlocked"], row["count_started"])
+        return row
+    if row["status"] != "skipped":
+        row["status_label"] = prep_svc.LOCKED_LABEL
+    row["button_label"] = "Почати підготовку" if row["status"] is None else "Підготувати"
+    return row
+
+
 def _apply_check_view(row: dict) -> dict:
     """Рахувальник з count_after_check: день гібриду відкривається після розблокування."""
     row["can_delete"] = False
     row["can_recount"] = False
     row["show_rebuild"] = False
-    if row.get("counted_by_other") or not row["countable"] or row["status"] == "ready":
+    if row.get("counted_by_other") or not row["countable"]:
+        return row
+    if row["status"] == "ready":
+        # Свій підрахунок після розблокування — знову відкрити й виправити числа.
+        if row["unlocked"]:
+            row.update(can_recount=True, reopen_only=True)
         return row
     if row["unlocked"]:
         if row["status"] == "in_progress" and not row["count_started"]:
             row["status_label"] = prep_svc.UNLOCKED_LABEL
+        return row
+    if row["status"] == "skipped":
+        row.update(
+            action=None,
+            button_label="Пропущено",
+            can_skip=False,
+            use_start_form=False,
+            locked_hint="День пропущено — відкрити його знову може підготовщик або менеджер",
+        )
         return row
     row.update(
         action=None,
@@ -1021,6 +1058,9 @@ def get_panel_view(
     if viewer == VIEWER_PREP:
         rows = [_apply_prep_view(r) for r in rows if r["hybrid"]]
         flexible_rows = [_apply_prep_view(r) for r in flexible_rows if r["hybrid"]]
+    elif viewer == VIEWER_MANAGER_CHECK:
+        rows = [_apply_manager_check_labels(r) if r["hybrid"] else r for r in rows]
+        flexible_rows = [_apply_manager_check_labels(r) if r["hybrid"] else r for r in flexible_rows]
     elif viewer == VIEWER_CHECK:
         rows = [_apply_check_view(r) if r["hybrid"] else r for r in rows]
         flexible_rows = [_apply_check_view(r) if r["hybrid"] else r for r in flexible_rows]

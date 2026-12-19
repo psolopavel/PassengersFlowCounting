@@ -110,7 +110,9 @@
                         {% if row.can_recount %}
                         <form action="/panel/count/{{ row.car.id }}/reset" method="post" class="inline reset-form"
                             target="_blank" rel="noopener" data-car-id="{{ row.car.id }}"
-                            data-car-name="{{ row.car.name or row.car.imei }}" data-current-kind="{{ row.kind }}">
+                            data-car-name="{{ row.car.name or row.car.imei }}" data-current-kind="{{ row.kind }}"
+                            {% if row.reopen_only %}data-reopen-only="1"{% endif %}
+                            {% if row.prep_note %}data-prep-note="1"{% endif %}>
                             <input type="hidden" name="day" value="{{ ref_day.isoformat() }}">
                             <input type="hidden" name="type" value="{{ row.schedule_type }}">
                             {% if selected_counter_id %}<input type="hidden" name="counter_id"
@@ -145,7 +147,7 @@
                         <form action="/panel/count/{{ row.car.id }}/rebuild" method="post" class="inline rebuild-form"
                             target="_blank" rel="noopener" data-car-id="{{ row.car.id }}"
                             data-car-name="{{ row.car.name or row.car.imei }}" data-current-kind="{{ row.kind }}"
-                            onsubmit="return confirm('Перезібрати {{ row.car.name or row.car.imei }}?\n\nСесію буде зібрано заново з обраним типом підрахунку. Введені числа не збережуться.');">
+                            onsubmit="return confirm('Перезібрати {{ row.car.name or row.car.imei }}?\n\nСесію буде зібрано заново з обраним типом підрахунку. Введені числа не збережуться.{% if row.prep_note %}\n\nДень повернеться вам на підготовку — його треба буде знову розблокувати.{% endif %}');">
                             <input type="hidden" name="day" value="{{ ref_day.isoformat() }}">
                             <input type="hidden" name="type" value="{{ row.schedule_type }}">
                             {% if selected_counter_id %}<input type="hidden" name="counter_id"
@@ -251,7 +253,7 @@
                 {% if is_manager_view %}
                 <option value="">— оберіть рахувальника —</option>
                 {% else %}
-                <option value="">Мій розклад</option>
+                <option value="{{ current_user.id }}" {% if selected_counter_id == current_user.id %}selected{% endif %}>Мій розклад</option>
                 {% endif %}
                 {% for c in counters %}
                 <option value="{{ c.id }}" {% if selected_counter_id==c.id %}selected{% endif %}>

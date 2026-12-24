@@ -1,8 +1,9 @@
 """Панель рахувальника: список машин, які треба порахувати за обраний день.
 
 Доступна рахувальникам (бачать себе) і менеджерам (обирають рахувальника
-у випадаючому списку для перегляду). Підготовщик гібриду теж обирає
-рахувальника, але працює лише з його днями гібриду (hybrid_prep_service).
+у випадаючому списку). Підготовщик гібриду теж обирає рахувальника, але
+працює лише з його днями гібриду (hybrid_prep_service). Менеджер гібрид
+за рахувальника з count_after_check не готує і не розблоковує.
 """
 
 import json
@@ -63,14 +64,26 @@ RULE_DENY = "deny"
 class _Access:
     """Хто працює на сторінці і за кого: target_id — власник сесій (counter_id)."""
 
-    def __init__(self, user: User, target_id: int, mode: str) -> None:
+    def __init__(
+        self, user: User, target_id: int, mode: str, owner: User | None = None,
+    ) -> None:
         self.user = user
         self.target_id = target_id
         self.mode = mode
+        self.owner = owner
 
     @property
     def is_prep(self) -> bool:
         return self.mode == MODE_PREP
+
+    @property
+    def manager_check(self) -> bool:
+        """Менеджер за рахувальника, чий гібрид готує підготовщик."""
+        return (
+            self.mode == MODE_MANAGER
+            and self.owner is not None
+            and self.owner.counts_after_check
+        )
 
     @property
     def acting_for_other(self) -> bool:
@@ -91,7 +104,9 @@ def _access(db: Session, user: User, counter_id) -> _Access | None:
     з count_after_check. None — чужий counter_id, до якого доступу немає."""
     cid = _parse_counter_id(counter_id)
     if user.is_manager:
-        return _Access(user, cid or int(user.id), MODE_MANAGER)
+        target_id = cid or int(user.id)
+        owner = user if target_id == int(user.id) else db.get(User, target_id)
+        return _Access(user, target_id, MODE_MANAGER, owner)
     if cid and cid != int(user.id):
         if not user.is_hybrid_preparer or not prep_svc.is_prep_target(db.get(User, cid)):
             return None
@@ -110,11 +125,24 @@ def _is_hybrid_day(car, session, data: dict | None, panel_type: str, route_kind:
 def _session_rule(
     acc: _Access, car, session, panel_type: str, route_kind: str | None = None,
 ) -> str:
-    """Доступ до дня: session=None — сесії ще немає (route_kind — обраний тип)."""
-    if acc.mode == MODE_MANAGER:
-        return RULE_EDIT
+    """Доступ до дня: session=None — сесії ще немає (route_kind — обраний тип).
+
+    Менеджер за рахувальника з count_after_check не готує гібрид і не
+    розблоковує день: до розблокування доступу до підрахунку немає,
+    після — дорахунок чисел.
+    """
     data = css.load_data(session) if session is not None else None
     hybrid = car is not None and _is_hybrid_day(car, session, data, panel_type, route_kind)
+    if acc.mode == MODE_MANAGER:
+        if acc.manager_check and hybrid:
+            if session is None or not prep_svc.is_unlocked(session):
+                if session is not None and session.status == "ready":
+                    return RULE_VIEW
+                return RULE_DENY
+            if session.status == "ready":
+                return RULE_VIEW
+            return RULE_COUNTS
+        return RULE_EDIT
     if acc.is_prep:
         if not hybrid:
             return RULE_DENY
@@ -130,25 +158,42 @@ def _session_rule(
     return RULE_DENY
 
 
-def _can_rebuild(acc: _Access, rule: str) -> bool:
+def _can_rebuild(acc: _Access, rule: str, session=None) -> bool:
     """Пересбор дня («Перерахувати» з треку, «Перезібрати»).
 
     Підготовщику — у будь-якому дні гібриду, зокрема розблокованому й завершеному
-    (для нього там RULE_VIEW). Рахувальнику з RULE_COUNTS — ні: розмітка зафіксована.
+    (для нього там RULE_VIEW). Менеджеру за рахувальника з count_after_check —
+    лише після розблокування. Рахувальнику з RULE_COUNTS — ні: розмітка зафіксована.
     """
-    return rule == RULE_EDIT or (acc.is_prep and rule == RULE_VIEW)
+    if rule == RULE_EDIT or (acc.is_prep and rule == RULE_VIEW):
+        return True
+    return (
+        acc.manager_check
+        and prep_svc.is_unlocked(session)
+        and rule in (RULE_VIEW, RULE_COUNTS)
+    )
 
 
 def _can_skip(acc: _Access, rule: str, session) -> bool:
-    """«Пропустити». Підготовщику — і в розблокованому дні гібриду, поки той не завершено."""
+    """«Пропустити». Підготовщику — і в розблокованому дні гібриду, поки той не завершено.
+
+    Менеджеру за рахувальника з count_after_check — лише після розблокування.
+    """
     if rule in (RULE_EDIT, RULE_COUNTS):
         return True
-    return acc.is_prep and rule == RULE_VIEW and session is not None and session.status == "in_progress"
+    return (
+        acc.is_prep
+        and rule == RULE_VIEW
+        and session is not None
+        and session.status == "in_progress"
+    )
 
 
 def _deny_message(acc: _Access | None) -> str:
     if acc is not None and acc.is_prep:
         return "Підготовщику доступні лише дні гібриду, які ще не розблоковано"
+    if acc is not None and acc.manager_check:
+        return "Цей день гібриду ще не розблоковано — його готує підготовщик"
     if acc is not None and acc.user.counts_after_check:
         return "Цей день гібриду ще готує підготовщик — підрахунок відкриється після розблокування"
     return "Немає доступу до цього підрахунку"
@@ -335,14 +380,10 @@ def _count_qs(acc: _Access, panel_type: str) -> str:
 def _prep_controls(db: Session, gps_db: Session, acc: _Access, car, session, data: dict) -> dict | None:
     """Кнопки «Розблокувати» / «Заблокувати» на сторінці гібриду.
 
-    Підготовщику — завжди; менеджеру — коли власник сесії рахує після перевірки.
+    Лише підготовщику, який працює за рахувальника. Менеджер день не розблоковує.
     """
-    if acc.mode == MODE_SELF or session.status != "in_progress":
+    if not acc.is_prep or session.status != "in_progress":
         return None
-    if acc.mode == MODE_MANAGER:
-        owner = db.get(User, acc.target_id)
-        if owner is None or not owner.counts_after_check:
-            return None
     unlocked = prep_svc.is_unlocked(session)
     started = prep_svc.count_started(session)
     warning = None
@@ -1130,7 +1171,7 @@ def count_rebuild(
             f"/panel/?day={ref_day.isoformat()}{type_qs}{_counter_qs(acc)}",
             status_code=HTTP_303_SEE_OTHER,
         )
-    if not _can_rebuild(acc, _session_rule(acc, car, session, panel_type)):
+    if not _can_rebuild(acc, _session_rule(acc, car, session, panel_type), session):
         return _deny_redirect(request, acc, ref_day, type_qs)
     if acc.is_prep:
         route_kind = "intercity"
@@ -1196,9 +1237,10 @@ def count_reset(
 ):
     """«Перерахувати»: пересбор data зі збереженням введених чисел.
 
-    Менеджер так само підхоплює догружений трек і в розблокованому дні гібриду.
-    Підготовщик після пересбору отримує день назад на розмітку (не розблоковано).
-    Рахувальник з RULE_COUNTS лише знову відкриває завершений день — без пересбору.
+    Менеджер так само підхоплює догружений трек і в розблокованому дні гібриду,
+    день лишається розблокованим. Підготовщик після пересбору отримує день
+    назад на розмітку (не розблоковано). Рахувальник з RULE_COUNTS лише знову
+    відкриває завершений день — без пересбору.
     """
     car = db.get(Car, car_id)
     ref_day = _parse_day(day) or _today_local()
@@ -1213,12 +1255,12 @@ def count_reset(
     rule = _session_rule(acc, car, session, panel_type) if session is not None else RULE_DENY
     if car is None or session is None:
         flash(request, "Сесію не знайдено", "error")
-    elif rule == RULE_COUNTS:
+    elif rule == RULE_COUNTS and not acc.manager_check:
         if session.status == "ready":
             css.set_status(db, session, "in_progress")
             summary_service.safe_materialize_day(db, car_id, ref_day, count_type=count_type)
             flash(request, "Підрахунок знову відкрито — можна виправити кількість людей", "info")
-    elif not _can_rebuild(acc, rule):
+    elif not _can_rebuild(acc, rule, session):
         return _deny_redirect(request, acc, ref_day, type_qs)
     else:
         try:
@@ -1405,7 +1447,7 @@ async def count_save(
 
 def _prep_session(db: Session, acc: _Access, car_id: int, body: dict):
     """Сесія гібриду для «Розблокувати» / «Заблокувати»: (session, None) або (None, відповідь)."""
-    if acc.mode == MODE_SELF:
+    if not acc.is_prep:
         return None, _denied_json()
     ref_day = _parse_day(body.get("day", "")) or _today_local()
     panel_type = _parse_panel_type(body.get("panelType") or "whole_day")

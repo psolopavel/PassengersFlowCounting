@@ -5,7 +5,7 @@
   1. Разбор пассажиров (не зависит от тарифов, замораживается при ready):
        * город    — passengers = data.result.in_salon_total;
        * межгород — FIFO-модель посадок/высадок по дельтам count между
-         сегментами внутри ходки (route_id + occurrence). Возвращает список
+         сегментами внутри ходки (route_id + trip_uid / occurrence). Возвращает список
          завершённых поездок [{route_id, from_id, to_id, pax}] и число посадок.
 
   2. Деньги (считаются на чтении, тариф — актуальный на count_day):
@@ -84,8 +84,14 @@ def _stop_id(seg: dict, side: str) -> int | None:
 # ── пассажиры ────────────────────────────────────────────────────────
 
 def _run_key(seg: dict) -> tuple:
-    """Ключ ходки: маршрут + номер прохождения."""
-    return (seg.get("route_id"), seg.get("occurrence"))
+    """Ключ ходки: маршрут + ходка підрахунку (trip_uid ручної / гібридної
+    розмітки), а без неї — номер прохождения. Номер ходки в гібриді може
+    повторитися, trip_uid — ні; маршрут у ключі, бо в одній trip_uid старих
+    сесій трапляються відрізки двох маршрутів."""
+    trip_uid = seg.get("trip_uid")
+    if trip_uid:
+        return (seg.get("route_id"), "t", trip_uid)
+    return (seg.get("route_id"), "o", seg.get("occurrence"))
 
 
 def _exit_order(queue: list[list[int]], drop_id: int | None, method: str) -> list[int]:
@@ -155,7 +161,7 @@ def _compute_run(
 def intercity_runs(data: dict, method: str = METHOD_FIFO) -> list[dict]:
     """Разбор каждой ходки межгорода способом method (fifo / lifo).
 
-    -> [{route_id, occurrence, segments, trips, boardings, warnings}] в порядке
+    -> [{route_id, occurrence, trip_uid, segments, trips, boardings, warnings}] в порядке
     появления ходок в data.segments; segments внутри ходки — по времени.
     """
     # Группируем по ходкам, сохраняя порядок появления; внутри — по времени.
@@ -164,12 +170,13 @@ def intercity_runs(data: dict, method: str = METHOD_FIFO) -> list[dict]:
         groups.setdefault(_run_key(seg), []).append(seg)
 
     runs: list[dict] = []
-    for (route_id, occurrence), segs in groups.items():
+    for segs in groups.values():
         segs_sorted = sorted(segs, key=lambda s: s.get("period_start_utc") or 0)
         trips, boardings, warnings = _compute_run(segs_sorted, clean_method(method))
         runs.append({
-            "route_id": route_id,
-            "occurrence": occurrence,
+            "route_id": segs_sorted[0].get("route_id"),
+            "occurrence": segs_sorted[0].get("occurrence"),
+            "trip_uid": segs_sorted[0].get("trip_uid"),
             "segments": segs_sorted,
             "trips": trips,
             "boardings": boardings,

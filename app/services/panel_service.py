@@ -49,8 +49,9 @@ _DONE_STATUSES = frozenset({"ready", "skipped"})
 #   default — рахувальник сам за себе або менеджер за будь-кого;
 #   prep    — підготовщик за іншого рахувальника: лише гібрид;
 #   check   — рахувальник з count_after_check: гібрид лише після розблокування;
-#   manager_check — менеджер за рахувальника з count_after_check: усі дії як
-#             у default, але гібрид підписаний як у підготовщика.
+#   manager_check — менеджер за рахувальника з count_after_check: гібрид
+#             готує підготовщик; до розблокування менеджер лише бачить статус,
+#             після — дивиться, дораховує, пропускає, перераховує й перезбирає.
 VIEWER_DEFAULT = "default"
 VIEWER_PREP = "prep"
 VIEWER_CHECK = "check"
@@ -985,16 +986,48 @@ def _apply_prep_view(row: dict) -> dict:
 
 
 def _apply_manager_check_labels(row: dict) -> dict:
-    """Менеджер за рахувальника з count_after_check: лише підписи, дії не обмежуються."""
-    if row.get("counted_by_other") or not row["countable"] or row["status"] == "ready":
+    """Менеджер за рахувальника з count_after_check: гібрид готує підготовщик.
+
+    До розблокування — лише статус, що день ще не відкрито.
+    Після розблокування — перегляд, дорахунок, пропуск, перерахунок і перезбірка.
+    Розблокувати й розмічати день менеджер не може.
+    """
+    if row.get("counted_by_other") or not row["countable"]:
         return row
     if row["unlocked"]:
         if row["status"] == "in_progress":
             row["status_label"] = prep_svc.state_label_for(row["unlocked"], row["count_started"])
         return row
-    if row["status"] != "skipped":
-        row["status_label"] = prep_svc.LOCKED_LABEL
-    row["button_label"] = "Почати підготовку" if row["status"] is None else "Підготувати"
+    row.update(
+        can_skip=False,
+        can_delete=False,
+        can_recount=False,
+        show_rebuild=False,
+        use_start_form=False,
+    )
+    if row["status"] == "ready":
+        return row
+    if row["status"] is None:
+        row.update(
+            action=None,
+            button_label="Очікує підготовки",
+            status_label=prep_svc.WAITING_LABEL,
+            locked_hint="День гібриду ще не розблоковано — його готує підготовщик",
+        )
+        return row
+    if row["status"] == "skipped":
+        row.update(
+            action=None,
+            button_label="Пропущено",
+            locked_hint="День пропущено і ще не розблоковано",
+        )
+        return row
+    row.update(
+        action=None,
+        button_label="Не розблоковано",
+        status_label=prep_svc.LOCKED_LABEL,
+        locked_hint="День гібриду ще не розблоковано — його готує підготовщик",
+    )
     return row
 
 
@@ -1020,7 +1053,7 @@ def _apply_check_view(row: dict) -> dict:
             button_label="Пропущено",
             can_skip=False,
             use_start_form=False,
-            locked_hint="День пропущено — відкрити його знову може підготовщик або менеджер",
+            locked_hint="День пропущено — відкрити його знову може підготовщик",
         )
         return row
     row.update(

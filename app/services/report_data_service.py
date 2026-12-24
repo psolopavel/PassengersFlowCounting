@@ -778,7 +778,8 @@ def build_intercity_report(
         route_id = run["route_id"]
         occurrence = _int(run["occurrence"])
         route_name = segs[0].get("route_name") or f"Маршрут {route_id}"
-        period = periods.get((route_id, run["occurrence"])) or {}
+        # Ходки розмітки: номер у гібриді може повторитися, час — з її відрізків.
+        period = {} if run.get("trip_uid") else periods.get((route_id, run["occurrence"])) or {}
         start_ts = period.get("start_utc") or segs[0].get("period_start_utc")
         end_ts = period.get("end_utc") or segs[-1].get("period_end_utc")
         duration = max(0, (_int(end_ts) or 0) - (_int(start_ts) or 0))

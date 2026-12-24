@@ -377,9 +377,9 @@ endif -%}
 
                     <td>
 
-                        {% if r.status == 'ready' %}<span class="pill pill-on">{{ r.status_label }}</span>
+                        {% if r.status in ('ready', 'unlocked') %}<span class="pill pill-on">{{ r.status_label }}</span>
 
-                        {% elif r.status == 'skipped' %}
+                        {% elif r.status in ('skipped', 'locked') %}
 
                         <span class="pill pill-off">{{ r.status_label }}</span>
 

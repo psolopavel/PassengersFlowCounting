@@ -470,6 +470,13 @@ def build_parts(
         if visits is None or not visits[0]:
             continue
         events, p_along, p_time = visits
+        if len(events) == 1 and not period.get("forced") and not _block_segments(
+            route, {"uid": ""}, events, track, times[pts[0]],
+        ):
+            # Маневр біля однієї зупинки (розворот на старті рейсу): відрізків
+            # немає, а маршрут угадано навмання. Якорем вікна такий проїзд бути
+            # не може — ходка розриву не перейшла б у справжній рейс після нього.
+            continue
         parts = _split_on_skips(route, events)
         edges = [((p_time[0], p_along[0]), None)]
         for prev, nxt in zip(parts, parts[1:]):
@@ -872,8 +879,12 @@ def apply_chronology(data: dict, chronology: list[dict]) -> dict:
             if resolved is None:
                 continue
             left = window.get("left")
-            if trip.get("from_left") and left and left["block_uid"] in block_trip:
-                tid = block_trip[left["block_uid"]]
+            left_tid = block_trip.get(left["block_uid"]) if trip.get("from_left") and left else None
+            # Рахувальник замінив маршрут продовження — це вже інша ходка: відрізки
+            # двох маршрутів в одній ходці дістають номер чужого маршруту, і виручка
+            # зливає її з наступною ходкою свого маршруту з тим самим номером.
+            if left_tid is not None and trip_routes[left_tid][0] == trip["route_id"]:
+                tid = left_tid
             else:
                 tid = new_trip(trip["route_id"], trip.get("route_name") or "")
             trip_segs[tid].extend(_manual_segments(trip, window, route, resolved))

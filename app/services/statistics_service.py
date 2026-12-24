@@ -13,8 +13,10 @@
   * над списком — зведення (ready / skipped / in_progress, сума часу, прострочено).
 
 Підготовка гібриду (hybrid_prep_service): день, який підготовщик дорахував сам
-(counted_by), зараховується йому, а не власнику сесії. Підготовлені для інших
-дні в рядки не входять — лише в зведення (prepared / prep_time_sec).
+(counted_by), зараховується йому, а не власнику сесії — одним рядком підрахунку.
+Підготовлені для інших дні входять у список окремими рядками типу
+«розблокування» зі статусом розблоковано / не розблоковано і часом prep_time_sec.
+Цей час у суму «Витрачено часу» не входить — лише в зведення підготовки.
 """
 
 from __future__ import annotations
@@ -32,15 +34,22 @@ from app.utils.local_tz import LOCAL_TZ, local_today
 DIMENSIONS = ("counter", "car")
 DIMENSION_LABELS = {"counter": "За рахувальником", "car": "За машиною"}
 
+PREP_KIND = "unlock"
+PREP_STATUS_UNLOCKED = "unlocked"
+PREP_STATUS_LOCKED = "locked"
+
 KIND_LABELS = {
     "city": "Місто",
     "intercity": "Міжмісто",
     "final_stop": "Кінцеві зупинки",
+    PREP_KIND: "розблокування",
 }
 STATUS_LABELS = {
     "in_progress": "в процесі",
     "ready": "підраховано",
     "skipped": "пропущено",
+    PREP_STATUS_UNLOCKED: "розблоковано",
+    PREP_STATUS_LOCKED: "не розблоковано",
 }
 _DONE_STATUSES = frozenset({"ready", "skipped"})
 
@@ -254,18 +263,94 @@ def analyze(
             summary["overdue"] += 1
 
     if dimension == "counter":
-        prepared = db.execute(
-            select(CountingSession.prep_time_sec).where(
+        prep_rows, prepared, prep_time_sec = _prep_rows(
+            db, entity_id=entity_id, from_day=from_day, to_day=to_day,
+        )
+        rows.extend(prep_rows)
+        rows.sort(key=lambda r: (r["count_day"], r["session_id"]), reverse=True)
+        summary["prepared"] = prepared
+        summary["prep_time_sec"] = prep_time_sec
+
+    return {"rows": rows, "summary": summary}
+
+
+def _prep_rows(
+    db: Session,
+    *,
+    entity_id: int,
+    from_day: date,
+    to_day: date,
+) -> tuple[list[dict], int, int]:
+    """Рядки днів гібриду, які цей рахувальник готував для інших.
+
+    День, який підготовщик дорахував сам (counted_by), сюди не входить:
+    він уже є в списку як звичайний підрахунок.
+    """
+    sessions = list(
+        db.execute(
+            select(CountingSession).where(
                 CountingSession.count_day >= from_day,
                 CountingSession.count_day <= to_day,
                 CountingSession.prepared_by == entity_id,
                 CountingSession.counted_by.is_distinct_from(entity_id),
             )
-        ).scalars().all()
-        summary["prepared"] = len(prepared)
-        summary["prep_time_sec"] = sum(int(sec or 0) for sec in prepared)
+        ).scalars()
+    )
+    if not sessions:
+        return [], 0, 0
 
-    return {"rows": rows, "summary": summary}
+    car_ids = {s.car_id for s in sessions}
+    cars = {
+        c.id: c
+        for c in db.execute(select(Car).where(Car.id.in_(car_ids))).scalars()
+    }
+    owner_ids = {s.counter_id for s in sessions if s.counter_id is not None}
+    owners = {
+        u.id: u
+        for u in db.execute(select(User).where(User.id.in_(owner_ids))).scalars()
+    } if owner_ids else {}
+
+    rows: list[dict] = []
+    prep_time_sec = 0
+    today_local = local_today()
+    for s in sessions:
+        unlocked = s.unlocked_at is not None
+        deadline = _deadline(s.count_day)
+        done_at = _to_local(s.unlocked_at) if unlocked else None
+        overdue = (not unlocked) and today_local > deadline
+        car = cars.get(s.car_id)
+        owner = owners.get(s.counter_id) if s.counter_id is not None else None
+        owner_name = (
+            (owner.name or owner.email) if owner is not None
+            else "Видалений рахувальник"
+        )
+        car_title = (car.name or car.imei) if car else f"#{s.car_id}"
+        car_imei = car.imei if car else ""
+        subtitle = " · ".join(part for part in (car_imei, owner_name) if part)
+        sec = int(s.prep_time_sec or 0)
+        prep_time_sec += sec
+        status = PREP_STATUS_UNLOCKED if unlocked else PREP_STATUS_LOCKED
+        rows.append({
+            "session_id": s.id,
+            "count_day": s.count_day,
+            "deadline": deadline,
+            "done_at": done_at,
+            "time_spent_sec": sec,
+            "status": status,
+            "status_label": STATUS_LABELS[status],
+            "kind": PREP_KIND,
+            "kind_label": KIND_LABELS[PREP_KIND],
+            "count_type": getattr(s, "count_type", None) or "full_day",
+            "overdue": overdue,
+            "comment": None,
+            "entity": {
+                "id": s.car_id,
+                "title": car_title,
+                "subtitle": subtitle,
+                "photo_url": None,
+            },
+        })
+    return rows, len(rows), prep_time_sec
 
 
 def _is_overdue(status: str, done_at: datetime | None, deadline: date) -> bool:

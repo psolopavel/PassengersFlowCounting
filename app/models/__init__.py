@@ -1,5 +1,6 @@
 from app.models.all_car_route import AllCarRoute
 from app.models.car import Car
+from app.models.car_daily_km import CarDailyKm
 from app.models.counting_daily_summary import CountingDailySummary
 from app.models.counting_session import CountingSession
 from app.models.joomla_user import JosUser
@@ -15,6 +16,7 @@ __all__ = [
     "User",
     "Counter",
     "Car",
+    "CarDailyKm",
     "Schedule",
     "Tariff",
     "CarRouteTariff",

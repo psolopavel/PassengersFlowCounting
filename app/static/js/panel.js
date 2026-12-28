@@ -544,6 +544,67 @@ function initCarNote() {
     });
 }
 
+// ---------- Кілометраж за вікно графіка (після відмальовки таблиці) ----------
+function formatKm(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "—";
+    const rounded = Math.round(n * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function initKmColumn() {
+    const table = document.getElementById("carsTable");
+    if (!table) return;
+    const cells = [...table.querySelectorAll(".km-cell")];
+    if (!cells.length) return;
+
+    cells.forEach((cell) => {
+        cell.textContent = "…";
+        cell.classList.add("muted");
+        cell.classList.remove("km-low");
+    });
+
+    const url = new URL(window.location.href);
+    const params = new URLSearchParams();
+    const day = url.searchParams.get("day")
+        || document.getElementById("panelDayInput")?.dataset.dayIso
+        || "";
+    if (day) params.set("day", day);
+    const type = url.searchParams.get("type");
+    if (type) params.set("type", type);
+    const counterId = url.searchParams.get("counter_id");
+    if (counterId) params.set("counter_id", counterId);
+
+    fetch(`/panel/km?${params.toString()}`)
+        .then((res) => res.json().then((data) => ({ res, data })))
+        .then(({ res, data }) => {
+            if (!res.ok || !data.ok) throw new Error(data.error || "km_failed");
+            const kmMap = data.km || {};
+            table.querySelectorAll("tr[data-car-id]").forEach((tr) => {
+                const cell = tr.querySelector(".km-cell");
+                if (!cell) return;
+                const raw = kmMap[tr.dataset.carId];
+                if (raw === null || raw === undefined) {
+                    cell.textContent = "—";
+                    cell.classList.add("muted");
+                    cell.classList.remove("km-low");
+                    return;
+                }
+                const km = Number(raw);
+                cell.textContent = formatKm(km);
+                cell.classList.remove("muted");
+                cell.classList.toggle("km-low", Number.isFinite(km) && km < 20);
+            });
+        })
+        .catch(() => {
+            cells.forEach((cell) => {
+                cell.textContent = "—";
+                cell.classList.add("muted");
+                cell.classList.remove("km-low");
+            });
+        });
+}
+
 // ---------- Оновлення списку машин ----------
 function initReload() {
     const btn = document.getElementById("panelReload");
@@ -557,6 +618,7 @@ function initReload() {
 document.addEventListener("DOMContentLoaded", () => {
     initTheme();
     initLastSeen();
+    initKmColumn();
     initPendingFilter();
     initCommentModal();
     initDayPicker();

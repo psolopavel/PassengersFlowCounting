@@ -597,6 +597,12 @@ a {
     font-weight: 600;
 }
 
+/* Кілометраж: менше 20 км — блідіше, щоб було видно «майже не їхала» */
+.km-cell.km-low {
+    color: var(--text-dim);
+    opacity: 0.55;
+}
+
 /* Фильтр «лише не підраховані» */
 #carsTable.hide-done tbody tr[data-ready="1"] {
     display: none;

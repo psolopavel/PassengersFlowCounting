@@ -17,6 +17,7 @@ from starlette.status import HTTP_303_SEE_OTHER
 from app.database import get_db, get_gps_db, get_routes_db
 from app.models import Car, User
 from app.security import require_panel_access
+from app.services import car_km_service
 from app.services import car_service as car_svc
 from app.services import counting_build_service
 from app.services import counting_session_service as css
@@ -363,6 +364,70 @@ def cars_view(
         other_pending_count=other_pending_count,
         **common,
     )
+
+
+def _cars_list_scope(
+    db: Session, user: User, counter_id, panel_type_raw: str,
+) -> tuple[int, str, str] | None:
+    """Той самий відбір рахувальника / viewer / type, що й на сторінці списку машин.
+
+    None — доступу немає або менеджер ще не обрав рахувальника.
+    """
+    cid = _parse_counter_id(counter_id)
+    viewer = svc.VIEWER_DEFAULT
+    if user.is_manager:
+        if cid is None:
+            return None
+        target_id = cid
+        selected = user if target_id == int(user.id) else db.get(User, target_id)
+        if selected is None:
+            return None
+        if selected.counts_after_check:
+            viewer = svc.VIEWER_MANAGER_CHECK
+    elif user.is_hybrid_preparer:
+        target_id = int(user.id)
+        if cid and cid != int(user.id):
+            if not any(int(c.id) == cid for c in prep_svc.list_prep_targets(db)):
+                return None
+            target_id = cid
+            viewer = svc.VIEWER_PREP
+    else:
+        target_id = int(user.id)
+        if user.counts_after_check:
+            viewer = svc.VIEWER_CHECK
+
+    panel_type = "whole_day" if viewer == svc.VIEWER_PREP else _parse_panel_type(panel_type_raw)
+    return target_id, viewer, panel_type
+
+
+@router.get("/km")
+def cars_km(
+    day: str = "",
+    type: str = "whole_day",
+    counter_id: str | None = None,
+    db: Session = Depends(get_db),
+    gps_db: Session = Depends(get_gps_db),
+    user: User = Depends(require_panel_access),
+):
+    """Кілометраж машин поточного списку. Окремий запит після відмальовки таблиці."""
+    ref_day = _parse_day(day) or _today_local()
+    scope = _cars_list_scope(db, user, counter_id, type)
+    if scope is None:
+        if user.is_manager and _parse_counter_id(counter_id) is None:
+            return JSONResponse({"ok": True, "km": {}})
+        return _denied_json()
+
+    target_id, viewer, panel_type = scope
+    view = svc.get_panel_view(
+        db, gps_db, counter_id=target_id, ref_day=ref_day,
+        schedule_type=panel_type, viewer=viewer,
+    )
+    cars = [row["car"] for row in view["rows"]] + [row["car"] for row in view["flexible_rows"]]
+    km_map = car_km_service.km_for_cars(db, gps_db, cars, ref_day)
+    return JSONResponse({
+        "ok": True,
+        "km": {str(car_id): km for car_id, km in km_map.items()},
+    })
 
 
 def _counter_qs(acc: _Access) -> str:

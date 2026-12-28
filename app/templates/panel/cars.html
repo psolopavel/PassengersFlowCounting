@@ -6,6 +6,7 @@
 
 {% macro car_row(row, ref_day, selected_counter_id) %}
 <tr data-ready="{{ '1' if row.status in ('ready', 'skipped') else '0' }}"
+    data-car-id="{{ row.car.id }}"
     class="{{ 'flexible-row' if row.flexible else '' }}">
     <td>
         <div class="car-name">{{ row.car.name or '—' }}</div>
@@ -49,6 +50,7 @@
             {% endif %}
         </span>
     </td>
+    <td class="km-cell muted" data-km>—</td>
     <td class="nowrap">{{ row.schedule_local[0] }} – {{ row.schedule_local[1] }}</td>
     <td>
         {% if row.flexible and row.remaining and row.remaining > 1 %}
@@ -303,6 +305,7 @@
                 <th>День на підрахунок</th>
                 <th>Очікувана Дата Підрахунку</th>
                 <th>Остання Координата</th>
+                <th>Кілометраж</th>
                 <th>Розклад (UTC+3)</th>
                 <th>Статус</th>
                 <th class="col-action"></th>
@@ -316,7 +319,7 @@
         {% if view.flexible_rows %}
         <tbody class="flexible-group">
             <tr class="flexible-group-head">
-                <td colspan="9">
+                <td colspan="10">
                     Оберіть будь-який день тижня, щоб порахувати
                 </td>
             </tr>

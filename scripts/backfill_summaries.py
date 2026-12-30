@@ -1,6 +1,7 @@
 """Разовый бэкофилл агрегата counting_daily_summary по существующим ready/skipped-сессиям.
 
-Запускать НА СЕРВЕРЕ (нужен доступ к БД) ПОСЛЕ применения sql/revenue_summary.sql:
+Запускать НА СЕРВЕРЕ (нужен доступ к БД) ПОСЛЕ применения sql/revenue_summary.sql
+и sql/summary_window.sql:
 
     python scripts/backfill_summaries.py
 

@@ -13,7 +13,8 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Car, CarDailyKm
+from app.models.car import Car
+from app.models.car_daily_km import CarDailyKm
 from app.services.car_service import parse_schedule_to_local
 from app.services import track_service
 from app.utils.debug_log import debug_exc

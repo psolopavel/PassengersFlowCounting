@@ -17,7 +17,7 @@ reset/rebuild/skip/delete — всё сводится к materialize_day(db, car
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, time
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -28,6 +28,10 @@ from app.services import gps_passengers_service as gps_pass
 from app.services import report_delivery_service
 from app.services import revenue_service as rev
 from app.services.counting_session_service import COUNT_TYPE_FULL_DAY, comment_from_data
+
+# Пока окно подсчёта в агрегате одно на всех: 05:00–23:00 местного времени.
+DEFAULT_COUNT_START = time(5, 0)
+DEFAULT_COUNT_END = time(23, 0)
 
 
 def _parse_data(session: CountingSession) -> dict | None:
@@ -115,6 +119,8 @@ def _summary_fields(
             "car_id": int(session.car_id),
             "imei": imei,
             "count_day": session.count_day,
+            "start_time": DEFAULT_COUNT_START,
+            "end_time": DEFAULT_COUNT_END,
             "kind": kind if kind in ("city", "intercity", "final_stop") else "city",
             "count_type": count_type,
             "status": session.status,
@@ -141,6 +147,8 @@ def _summary_fields(
         "car_id": int(session.car_id),
         "imei": imei,
         "count_day": session.count_day,
+        "start_time": DEFAULT_COUNT_START,
+        "end_time": DEFAULT_COUNT_END,
         "kind": kind,
         "count_type": count_type,
         "status": session.status,
@@ -218,7 +226,9 @@ def materialize_day(
     if car is not None and car.imei:
         imei = str(car.imei).strip()
 
-    fields = _summary_fields(session, data, imei, rev.car_revenue_method(car))
+    fields = _summary_fields(
+        session, data, imei, rev.car_revenue_method(car)
+    )
     was_city = (
         existing is not None
         and existing.status == "ready"

@@ -15,7 +15,8 @@
 Підготовка гібриду (hybrid_prep_service): день, який підготовщик дорахував сам
 (counted_by), зараховується йому, а не власнику сесії — одним рядком підрахунку.
 Підготовлені для інших дні входять у список окремими рядками типу
-«розблокування» зі статусом розблоковано / не розблоковано і часом prep_time_sec.
+«розблокування» зі статусом розблоковано / не розблоковано / пропущено
+і часом prep_time_sec. Пропущений підготовщиком день показує причину з data.comment.
 Цей час у суму «Витрачено часу» не входить — лише в зведення підготовки.
 """
 
@@ -314,10 +315,20 @@ def _prep_rows(
     prep_time_sec = 0
     today_local = local_today()
     for s in sessions:
+        skipped = s.status == "skipped"
         unlocked = s.unlocked_at is not None
         deadline = _deadline(s.count_day)
-        done_at = _to_local(s.unlocked_at) if unlocked else None
-        overdue = (not unlocked) and today_local > deadline
+        if skipped:
+            # Пропуск підготовщика знімає unlocked_at, тому дивимось на status.
+            done_at = _to_local(s.updated_at)
+            overdue = False
+            status = "skipped"
+            comment = comment_from_data(_parse_session_data(s.data))
+        else:
+            done_at = _to_local(s.unlocked_at) if unlocked else None
+            overdue = (not unlocked) and today_local > deadline
+            status = PREP_STATUS_UNLOCKED if unlocked else PREP_STATUS_LOCKED
+            comment = None
         car = cars.get(s.car_id)
         owner = owners.get(s.counter_id) if s.counter_id is not None else None
         owner_name = (
@@ -329,7 +340,6 @@ def _prep_rows(
         subtitle = " · ".join(part for part in (car_imei, owner_name) if part)
         sec = int(s.prep_time_sec or 0)
         prep_time_sec += sec
-        status = PREP_STATUS_UNLOCKED if unlocked else PREP_STATUS_LOCKED
         rows.append({
             "session_id": s.id,
             "count_day": s.count_day,
@@ -342,7 +352,7 @@ def _prep_rows(
             "kind_label": KIND_LABELS[PREP_KIND],
             "count_type": getattr(s, "count_type", None) or "full_day",
             "overdue": overdue,
-            "comment": None,
+            "comment": comment,
             "entity": {
                 "id": s.car_id,
                 "title": car_title,

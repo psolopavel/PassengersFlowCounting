@@ -461,13 +461,20 @@ def recover_stale_sending(db: Session) -> int:
     return int(count or 0)
 
 
-def build_download(db: Session, car: Car, session: CountingSession) -> tuple[bytes, str]:
+def build_download(
+    db: Session,
+    car: Car,
+    session: CountingSession,
+    data: dict | None = None,
+) -> tuple[bytes, str]:
     """xlsx дня за запитом (API) — той самий, що йде в листі. -> (bytes, filename).
 
     Версія узгоджена з надісланими листами: дані не змінилися — номер останнього
-    листа, змінилися — номер наступного.
+    листа, змінилися — номер наступного. data — уже обрезанный JSON, если API
+    отдаёт не весь день.
     """
-    data = _load_data(session)
+    if data is None:
+        data = _load_data(session)
     if data is None:
         raise ValueError("Немає даних сесії")
     kind = data.get("kind") or session.kind

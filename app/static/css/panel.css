@@ -994,6 +994,32 @@ button.session-comment-trigger.has-comment::after {
     border-color: var(--accent);
 }
 
+.comment-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin: -0.45rem 0 -0.35rem;
+}
+
+.comment-preset {
+    padding: 0.28rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.82rem;
+    line-height: 1.3;
+    cursor: pointer;
+}
+
+.comment-preset:hover,
+.comment-preset:focus-visible {
+    border-color: var(--accent);
+    color: var(--accent);
+    outline: none;
+}
+
 .modal-footer {
     display: flex;
     justify-content: flex-end;

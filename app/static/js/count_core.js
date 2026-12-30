@@ -58,7 +58,9 @@ const PHOTO_PARALLEL = 3;
 const PHOTO_WAIT_MAX_MS = 5000;
 // Завислий запит фото обриваємо, щоб він не тримав слот паралельності вічно.
 const PHOTO_LOAD_TIMEOUT_MS = 15000;
-const STALL_TIMEOUT_MS = 1500;
+// Скільки максимум тримаємо годинник, поки відео буферизується. Це запобіжник
+// від завислого запиту, а не звичайний режим: повільне відео треба дочекатися.
+const VIDEO_WAIT_MAX_MS = 20000;
 const END_EPS = 0.25;
 const MIN_VIEW_SEC = 60;
 const ZOOM_STEP = 1.25;
@@ -594,34 +596,49 @@ export class MultiCamPlayer {
         if (!chunk) return false;
 
         c.photoWaitSince = 0;
-        this.showLayer(c, "video");
         const v = c.els.video;
-        if (c.activeUrl !== chunk.url) {
+        // Після помилки ролик пробуємо знову лише за явною перемоткою користувача.
+        if (c.activeUrl !== chunk.url || (force && v.error)) {
             c.activeUrl = chunk.url;
             c.activePhoto = null;
             v.src = chunk.url;
-            c.needSeek = utc - chunk.chunk_start_utc;
+            c.needSeek = true;
+            c.stallSince = 0;
         }
-        const desired = utc - chunk.chunk_start_utc;
-        if (v.readyState >= 1) {
-            if (c.needSeek != null) {
-                try { v.currentTime = c.needSeek; } catch (e) { /* ignore */ }
-                c.needSeek = null;
-            } else if (force || Math.abs(v.currentTime - desired) > DRIFT_SEC) {
-                try { v.currentTime = desired; } catch (e) { /* ignore */ }
-            }
+        if (v.error) {
+            this.showLayer(c, "black");
+            c.els.badge.textContent = "відео недоступне";
+            c.stallSince = 0;
+            c.stall = false;
+            return true;
         }
+        this.showLayer(c, "video");
+
+        // Файл буває коротшим за свій інтервал: за кінець не перемотуємо.
+        const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+        const desired = clamp(utc - chunk.chunk_start_utc, 0, dur);
+        // Кожна перемотка скасовує поточний запит stream.php. Тому розбіжність
+        // виправляємо лише на готовому відео: інакше годинник тікає, перемотка
+        // зриває завантаження, і запити (canceled) сиплються без кінця.
+        const drifted = !v.seeking && v.readyState >= 3 && Math.abs(v.currentTime - desired) > DRIFT_SEC;
+        if (v.readyState >= 1 && (force || c.needSeek || drifted)) {
+            try { v.currentTime = desired; } catch (e) { /* ignore */ }
+            c.needSeek = null;
+            c.stallSince = 0; // нова позиція — новий відлік очікування
+        }
+        const atEnd = !v.seeking && (v.ended || v.currentTime >= dur - END_EPS);
         if (this.playing && !this.holding) {
             v.playbackRate = this.rate();
-            if (v.paused) v.play().catch(() => { });
+            // play() на закінченому відео перемотав би його на початок.
+            if (v.paused && !atEnd) v.play().catch(() => { });
         } else if (!v.paused) {
             v.pause();
         }
-        const atEnd = v.ended || (v.duration > 0 && v.currentTime >= v.duration - END_EPS);
-        const buffering = this.playing && v.readyState < 3 && !atEnd;
+        const buffering = this.playing && !atEnd && (v.seeking || v.readyState < 3);
         if (buffering) {
             if (!c.stallSince) c.stallSince = performance.now();
-            c.stall = (performance.now() - c.stallSince) < STALL_TIMEOUT_MS;
+            c.stall = (performance.now() - c.stallSince) < VIDEO_WAIT_MAX_MS;
+            c.els.badge.textContent = "відео · завантаження…";
         } else {
             c.stallSince = 0;
             c.stall = false;

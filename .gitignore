@@ -27,7 +27,7 @@ pip-wheel-metadata/
 htmlcov/
 .tox/
 .nox/
-
+tmp/
 # --- Логи и runtime-данные ---
 *.log
 app/logs/

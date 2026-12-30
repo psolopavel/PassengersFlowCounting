@@ -4,6 +4,14 @@
 {% set cparam = (type_qs ~ ('&counter_id=' ~ selected_counter_id if (can_pick_counter and selected_counter_id) else ''))
 %}
 
+{% macro skip_reason_presets() %}
+<div class="comment-presets" role="group" aria-label="Заготовлені причини пропуску">
+    <button type="button" class="comment-preset" data-comment-preset="Не їздив">Не їздив</button>
+    <button type="button" class="comment-preset" data-comment-preset="Проблема з медіа">Проблема з медіа</button>
+    <button type="button" class="comment-preset" data-comment-preset="Проблема з треком">Проблема з треком</button>
+</div>
+{% endmacro %}
+
 {% macro car_row(row, ref_day, selected_counter_id) %}
 <tr data-ready="{{ '1' if row.status in ('ready', 'skipped') else '0' }}"
     data-car-id="{{ row.car.id }}"
@@ -367,6 +375,7 @@
         <div class="modal-body">
             <p class="modal-hint" id="sessionCommentModalHint"></p>
             <label for="sessionCommentEdit" class="modal-label">Коментар</label>
+            {{ skip_reason_presets() }}
             <textarea id="sessionCommentEdit" class="modal-textarea" rows="4" maxlength="2000"
                 placeholder="Нотатки до підрахунку…"></textarea>
             <p class="modal-hint modal-save-status hidden" id="sessionCommentEditStatus"></p>
@@ -393,6 +402,7 @@
             <div class="modal-body">
                 <p class="modal-hint" id="skipModalHint"></p>
                 <label for="skipComment" class="modal-label">Причина пропуску</label>
+                {{ skip_reason_presets() }}
                 <textarea id="skipComment" name="comment" class="modal-textarea" rows="4" maxlength="2000"
                     placeholder="Коментар (необов'язково)"></textarea>
             </div>

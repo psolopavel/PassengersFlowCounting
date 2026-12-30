@@ -319,6 +319,16 @@ function initDayPicker() {
     input.addEventListener("input", resetInvalid);
 }
 
+function bindCommentPresets(root, textarea) {
+    if (!root || !textarea) return;
+    root.querySelectorAll("[data-comment-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            textarea.value = btn.dataset.commentPreset || btn.textContent.trim();
+            textarea.focus();
+        });
+    });
+}
+
 // ---------- Модалка коментаря до підрахунку (будь-який статус сесії) ----------
 function initSessionCommentModal() {
     const modal = document.getElementById("sessionCommentModal");
@@ -329,6 +339,7 @@ function initSessionCommentModal() {
     const saveBtn = document.getElementById("sessionCommentSave");
     const statusEl = document.getElementById("sessionCommentEditStatus");
     let activeBtn = null;
+    bindCommentPresets(modal, textarea);
 
     const updateBtnState = (btn, comment) => {
         const text = (comment || "").trim();
@@ -433,6 +444,7 @@ function initSkipModal() {
     const counterInput = document.getElementById("skipModalCounterId");
     const routeKindInput = document.getElementById("skipModalRouteKind");
     const commentInput = document.getElementById("skipComment");
+    bindCommentPresets(modal, commentInput);
 
     const setOptionalField = (input, value, name) => {
         if (!input) return;
